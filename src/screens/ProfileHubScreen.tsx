@@ -6,6 +6,7 @@ import {
   Home,
   Wallet,
   ShoppingBag,
+  Backpack,
   Award,
   Settings,
   Star,
@@ -37,6 +38,7 @@ interface ProfileHubProps {
   onLinkGoogle?: () => void;
   onResendVerification?: () => void;
   onSignOut?: () => void;
+  onOpenMyRoom?: () => void;
   onNavigate: (route: ScreenRoute) => void;
   onCopyId: (id: string) => void;
 }
@@ -51,6 +53,7 @@ export const ProfileHubScreen: React.FC<ProfileHubProps> = ({
   onLinkGoogle,
   onResendVerification,
   onSignOut,
+  onOpenMyRoom,
   onNavigate,
   onCopyId,
 }) => {
@@ -91,17 +94,18 @@ export const ProfileHubScreen: React.FC<ProfileHubProps> = ({
     { label: 'الحدث الخاصة بي', icon: <Star className="w-5 h-5" />, route: { name: 'myEvents' } },
     { label: 'غرفتي', icon: <Home className="w-5 h-5" />, route: { name: 'voiceRoom', roomId: profile.id || 'my-room' } },
     { label: 'المحفظة', icon: <Wallet className="w-5 h-5" />, route: { name: 'wallet', initialTab: 'recharge' } },
-    { label: 'وكالة الشحن', icon: <Building2 className="w-5 h-5" />, route: { name: 'rechargeAgency' } },
+    { label: 'حقيبتي', icon: <Backpack className="w-5 h-5 text-[#FFD700]" />, route: { name: 'myBag' } },
     { label: 'مركز تسوق', icon: <ShoppingBag className="w-5 h-5" />, route: { name: 'shop' } },
+    { label: 'وكالة الشحن', icon: <Building2 className="w-5 h-5" />, route: { name: 'rechargeAgency' } },
     { label: 'ميدالية', icon: <Award className="w-5 h-5" />, route: { name: 'medals' } },
     { label: 'الوكالة', icon: <Building2 className="w-5 h-5" />, route: { name: 'agency' } },
     { label: 'الإعدادات', icon: <Settings className="w-5 h-5" />, route: { name: 'settings' } },
   ];
 
   return (
-    <div className="relative min-h-screen w-full overflow-x-hidden pb-28 lg:pb-12">
+    <div className="relative min-h-screen w-full overflow-x-hidden pb-28">
       {/* Burgundy & Gold Royal Theater Stage Backdrop */}
-      <div className="fixed inset-0 lg:right-64 -z-10 pointer-events-none">
+      <div className="fixed inset-0 -z-10 pointer-events-none">
         <RoyalImage
           src={APP_IMAGES.royalStage}
           alt="مسرح ملكي ذهبي وعنابي"
@@ -153,19 +157,20 @@ export const ProfileHubScreen: React.FC<ProfileHubProps> = ({
             <button
               type="button"
               onClick={() => onNavigate({ name: 'publicProfile' })}
-              className="group relative mb-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FFD700] rounded-full cursor-pointer"
+              className="group relative mb-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400 rounded-full cursor-pointer"
               aria-label="فتح الملف الشخصي العام"
             >
-              <div className="p-1 rounded-full bg-gradient-to-b from-[#FFF7CC] via-[#FFD700] to-[#92400E] shadow-[0_0_28px_rgba(255,215,0,0.35)]">
-                <AvatarCircle
-                  src={profile.avatar}
-                  alt={profile.name}
-                  initials={profile.name[0]}
-                  sizeClass="w-24 h-24 sm:w-28 sm:h-28"
-                  ringClass="border-2 border-white/80"
-                  className="transition-transform duration-200 group-hover:scale-[1.03]"
-                />
-              </div>
+              <AvatarCircle
+                src={profile.avatar}
+                alt={profile.name}
+                initials={profile.name[0]}
+                sizeClass="w-24 h-24 sm:w-28 sm:h-28"
+                ringClass="border-2 border-white/40"
+                frameUrl={profile.frameUrl}
+                frameKind={profile.frameKind}
+                animateFrame
+                className="transition-transform duration-200 group-hover:scale-[1.03]"
+              />
             </button>
 
             {/* Name, Official Owner Badge, Online Gender Dot & Algeria Flag */}
@@ -357,7 +362,13 @@ export const ProfileHubScreen: React.FC<ProfileHubProps> = ({
               <button
                 key={item.label}
                 type="button"
-                onClick={() => onNavigate(item.route)}
+                onClick={() => {
+                  if (item.route.name === 'voiceRoom' && onOpenMyRoom) {
+                    onOpenMyRoom();
+                  } else {
+                    onNavigate(item.route);
+                  }
+                }}
                 className={`w-full flex items-center justify-between px-5 py-4 text-right hover:bg-white/[0.07] active:bg-white/[0.12] transition-colors cursor-pointer min-h-[58px] ${
                   idx !== menuItems.length - 1 ? 'border-b border-white/[0.07]' : ''
                 }`}

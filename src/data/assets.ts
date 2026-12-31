@@ -1,9 +1,12 @@
 import type { AppState, CountryCode } from '../types/app';
 import { ARAB_AND_TURKEY_COUNTRIES } from './countries';
 
+export const LEGACY_PLAIN_ROOM_BG = '/src/assets/images/voice_room_stage_1798445550034.jpg';
+
 export const APP_IMAGES = {
   royalStage: '/src/assets/images/royal_profile_stage_1798445548381.jpg',
-  voiceRoomStage: '/src/assets/images/voice_room_stage_1798445550034.jpg',
+  lionRoomBg: '/src/assets/images/royal_leaderboard_lions_stage_1798674201336.jpg',
+  voiceRoomStage: '/src/assets/images/royal_leaderboard_lions_stage_1798674201336.jpg',
   eaglePurpleBg: '/src/assets/images/eagle_purple_bg_1798445550003.jpg',
   loginCollageBg: '/src/assets/images/login_collage_clean_1798460419659.jpg',
   svipWarriorLion: '/src/assets/images/svip_warrior_lion_1798446688408.jpg',
@@ -131,8 +134,8 @@ export const INITIAL_STATE: AppState = {
     countryName: 'Algeria',
     birthDate: '2000-01-01',
     bio: '',
-    avatar: APP_IMAGES.turkiAvatar,
-    cover: APP_IMAGES.turkiCover,
+    avatar: '',
+    cover: '',
     charmLevel: 1,
     charmNeededXp: 1000,
     wealthLevel: 1,
@@ -177,7 +180,8 @@ export const INITIAL_STATE: AppState = {
   recentSearchIds: [],
   roomState: {
     roomName: 'غرفة لمتنا الملكية',
-    roomCover: APP_IMAGES.voiceRoomStage,
+    roomCover: '',
+    roomBackground: APP_IMAGES.lionRoomBg,
     roomTopic: 'ترحيب ودردشة',
     roomTopicDesc: 'أهلاً وسهلاً بكم في غرفتنا الصوتية',
     roomTag: 'Party',

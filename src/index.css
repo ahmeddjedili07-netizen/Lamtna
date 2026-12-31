@@ -256,3 +256,50 @@
   will-change: transform, opacity;
 }
 
+/* Entry Banner: 1.0s slide from right -> 2.6s hold in center -> 0.6s exit to left (total 4.2s) */
+@keyframes entryBannerSlideRtl {
+  0% {
+    transform: translateX(115vw);
+    opacity: 0;
+  }
+  23.8% {
+    transform: translateX(0);
+    opacity: 1;
+  }
+  85.7% {
+    transform: translateX(0);
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(-115vw);
+    opacity: 0;
+  }
+}
+
+.animate-entry-banner-rtl {
+  animation: entryBannerSlideRtl 4.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* Animated Room Entry cinematic glide-in */
+@keyframes roomEntryGlideIn {
+  0% {
+    transform: scale(0.82) translateY(20px);
+    opacity: 0;
+  }
+  18% {
+    transform: scale(1) translateY(0);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1) translateY(0);
+    opacity: 1;
+  }
+}
+
+.animate-room-entry-stage {
+  animation: roomEntryGlideIn 0.7s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+

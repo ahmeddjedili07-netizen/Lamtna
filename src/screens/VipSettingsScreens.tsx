@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronRight,
   ChevronLeft,
@@ -10,10 +10,9 @@ import {
 } from 'lucide-react';
 import {
   APP_IMAGES,
-  SHOP_FRAMES,
-  SHOP_VEHICLES,
   VIP_TIERS_DATA,
 } from '../data/assets';
+import type { AppPricingConfig } from '../lib/pricingConfig';
 import type {
   AppState,
   RoomSummary,
@@ -23,17 +22,22 @@ import type {
 } from '../types/app';
 import { AvatarCircle, RoyalImage } from '../components/AvatarWithFrame';
 import {
-  BlackSupercarSVG,
-  BlueMotoSVG,
   CountryFlag,
-  FrameRingSVG,
   MedalCrestSVG,
   SvipMiniBadge,
   VipCrystalCrest,
   VipMiniBadge,
 } from '../components/LuxuryAssets';
 import { WessalStoreBrowser } from '../components/WessalStoreBrowser';
+import { PWAInstallButton } from '../components/PWAInstallButton';
+import {
+  lookupPublicProfileById,
+  lookupRoomById,
+  mapPublicProfileToSocialUser,
+  mapVoiceRoomDocToSummary,
+} from '../lib/appFirestore';
 import type { EquippedStoreLoadout } from '../utils/storeInventory';
+import { clearEncryptedMediaCache } from '../services/secureMediaCache';
 
 const SimpleHeader: React.FC<{ title: string; onBack: () => void }> = ({ title, onBack }) => (
   <header className="relative flex items-center justify-center h-14 mb-6 border-b border-white/[0.07]">
@@ -167,7 +171,7 @@ export const VipCenterScreen: React.FC<{
       </div>
 
       {/* Bottom Sticky Renewal Bar */}
-      <div className="fixed bottom-0 inset-x-0 lg:right-64 z-30 bg-[#1B0E06]/95 backdrop-blur-md border-t border-[#FFD700]/30 px-4 py-3.5">
+      <div className="fixed bottom-0 inset-x-0 z-30 bg-[#1B0E06]/95 backdrop-blur-md border-t border-[#FFD700]/30 px-4 py-3.5">
         <div className="max-w-3xl mx-auto flex items-center justify-between gap-4">
           <div>
             <p className="text-sm sm:text-base font-extrabold text-[#FFD700] tabular-nums">
@@ -191,11 +195,20 @@ export const VipCenterScreen: React.FC<{
 /** Settings Screen */
 export const SettingsScreen: React.FC<{
   isOwnerEmail?: boolean;
+  onOpenWebsite?: () => void;
   onNavigate: (route: ScreenRoute) => void;
   onToast: (msg: string) => void;
   onBack: () => void;
-}> = ({ isOwnerEmail = false, onNavigate, onToast, onBack }) => {
+}> = ({ isOwnerEmail = false, onOpenWebsite, onNavigate, onToast, onBack }) => {
   const rows = [
+    ...(onOpenWebsite
+      ? [
+          {
+            label: 'الموقع الرسمي ورابط التحميل للأندرويد',
+            action: () => onOpenWebsite(),
+          },
+        ]
+      : []),
     { label: 'وكالة الشحن', action: () => onNavigate({ name: 'rechargeAgency' }) },
     ...(isOwnerEmail
       ? [
@@ -214,7 +227,15 @@ export const SettingsScreen: React.FC<{
     { label: 'القائمة السوداء', action: () => onNavigate({ name: 'blacklist' }) },
     { label: 'إعداد الكتلة', action: () => onToast('إعدادات الكتلة مفعلة افتراضيًا') },
     { label: 'إعدادات المحتوى', action: () => onToast('تم فتح تفضيلات المحتوى الآمن') },
-    { label: 'مسح ذاكرة التخزين المؤقت', action: () => onToast('تم مسح الذاكرة المؤقتة (24.5 MB)') },
+    {
+      label: 'مسح ذاكرة التخزين المؤقت',
+      action: () => {
+        void clearEncryptedMediaCache().then(({ freedBytes }) => {
+          const mb = (freedBytes / (1024 * 1024)).toFixed(1);
+          onToast(`تم مسح الكاش المشفّر بنجاح (${mb} MB)`);
+        });
+      },
+    },
     { label: 'الموضوع', action: () => onToast('الوضع الملكي الداكن نشط الآن') },
     { label: 'اختيار اللغة', action: () => onNavigate({ name: 'language' }) },
     { label: 'حذف الحساب', action: () => onToast('يرجى التواصل مع الدعم لتأكيد حذف الحساب') },
@@ -222,8 +243,9 @@ export const SettingsScreen: React.FC<{
 
   return (
     <div className="min-h-screen w-full bg-[#060916] pb-12">
-      <div className="max-w-2xl mx-auto px-4 sm:px-6 pt-4">
+      <div className="max-w-2xl mx-auto px-4 pt-4 space-y-4">
         <SimpleHeader title="الإعدادات" onBack={onBack} />
+        <PWAInstallButton variant="banner" onToast={onToast} />
         <div className="divide-y divide-white/[0.07]">
           {rows.map((row) => (
             <button
@@ -414,9 +436,11 @@ export const ShopScreen: React.FC<{
   profileName: string;
   profileAvatar: string;
   coins: number;
-  ownedFrames: string[];
-  activeFrameId: string;
-  onBuyOrEquipFrame: (id: string, name: string, price: number) => void;
+  isInfiniteCoins?: boolean;
+  ownedFrames?: string[];
+  activeFrameId?: string;
+  pricingConfig?: AppPricingConfig | null;
+  onBuyOrEquipFrame?: (id: string, name: string, price: number) => void;
   onSpendCoins: (amount: number, reason: string) => boolean;
   onLoadoutChange?: (loadout: EquippedStoreLoadout) => void;
   onToast: (msg: string) => void;
@@ -426,96 +450,30 @@ export const ShopScreen: React.FC<{
   profileName,
   profileAvatar,
   coins,
-  ownedFrames,
-  activeFrameId,
-  onBuyOrEquipFrame,
+  isInfiniteCoins = false,
+  pricingConfig = null,
   onSpendCoins,
   onLoadoutChange,
   onToast,
   onBack,
 }) => {
-  const variantMap: Record<string, 'violet' | 'gold' | 'sapphire' | 'emerald'> = {
-    'frame-violet': 'violet',
-    'frame-gold': 'gold',
-    'frame-sapphire': 'sapphire',
-    'frame-emerald': 'emerald',
-  };
-
   return (
     <div className="min-h-screen w-full bg-[#0E0720] pb-16">
       <div className="max-w-3xl mx-auto px-4 sm:px-6 pt-4">
         <SimpleHeader title="مركز تسوق" onBack={onBack} />
 
-        {/* Primary Luxury Store synced with wisallive-ee1d3 Storage */}
+        {/* Real Luxury Store synced & auto-flattened directly from Firebase Storage (zero fake local items) */}
         <WessalStoreBrowser
           uid={uid}
           profileName={profileName}
           profileAvatar={profileAvatar}
           coins={coins}
+          isInfiniteCoins={isInfiniteCoins}
+          pricingConfig={pricingConfig}
           onSpendCoins={onSpendCoins}
           onLoadoutChange={onLoadoutChange}
           onToast={onToast}
         />
-
-        <div className="mt-10 pt-8 border-t border-white/10">
-          <h2 className="text-base font-extrabold text-amber-200 mb-4">إطارات محلية إضافية</h2>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 mb-8">
-            {SHOP_FRAMES.map((fr) => {
-              const owned = ownedFrames.includes(fr.id);
-              const active = activeFrameId === fr.id;
-              return (
-                <div
-                  key={fr.id}
-                  className="rounded-2xl bg-[#1D1038] border border-purple-300/20 p-4 flex flex-col items-center gap-2.5"
-                >
-                  <FrameRingSVG variant={variantMap[fr.id] ?? 'violet'} className="w-16 h-16" />
-                  <p className="text-xs font-bold text-white text-center">{fr.name}</p>
-                  <p className="text-[11px] text-amber-300 tabular-nums">{owned ? fr.duration : `${fr.price.toLocaleString('en-US')} كونز`}</p>
-                  <button
-                    type="button"
-                    onClick={() => onBuyOrEquipFrame(fr.id, fr.name, fr.price)}
-                    className={`w-full py-1.5 rounded-full text-xs font-bold cursor-pointer ${
-                      active
-                        ? 'bg-emerald-600/80 text-white'
-                        : owned
-                        ? 'bg-purple-600 text-white'
-                        : 'bg-amber-500 text-slate-950'
-                    }`}
-                  >
-                    {active ? 'مفعّل' : owned ? 'تفعيل' : 'شراء'}
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-
-          <h2 className="text-base font-extrabold text-amber-200 mb-4">السيارات والدخوليات</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {SHOP_VEHICLES.map((v) => (
-              <div
-                key={v.id}
-                className="rounded-2xl bg-gradient-to-l from-[#320D1B] to-[#1A0812] border border-rose-300/25 p-5 flex items-center justify-between gap-4"
-              >
-                <div>
-                  <p className="text-base font-bold text-white">{v.name}</p>
-                  <p className="text-xs text-amber-200/80 mt-1 tabular-nums">{v.duration}</p>
-                  <button
-                    type="button"
-                    onClick={() => onToast(`تم تجهيز دخولية ${v.name}`)}
-                    className="mt-3 px-4 py-1.5 rounded-full bg-purple-600 hover:bg-purple-500 text-xs font-bold text-white cursor-pointer"
-                  >
-                    تجهيز
-                  </button>
-                </div>
-                {v.id === 'veh-moto' ? (
-                  <BlueMotoSVG className="w-24 h-14 shrink-0" />
-                ) : (
-                  <BlackSupercarSVG className="w-24 h-14 shrink-0" />
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
       </div>
     </div>
   );
@@ -573,21 +531,150 @@ export const AgencyScreen: React.FC<{
   </div>
 );
 
-/** Search Screen */
+/** Search Screen — Searches BOTH users (by numeric ID, name, or UID) and active rooms via Firebase */
 export const SearchScreen: React.FC<{
   rooms?: RoomSummary[];
+  users?: SocialUser[];
   recentIds: string[];
   onClearHistory: () => void;
+  onSaveHistory?: (term: string) => void;
   onEnterRoom: (room: RoomSummary) => void;
+  onOpenUserProfile?: (user: SocialUser) => void;
   onBack: () => void;
-}> = ({ rooms = [], recentIds, onClearHistory, onEnterRoom, onBack }) => {
+}> = ({
+  rooms = [],
+  users = [],
+  recentIds,
+  onClearHistory,
+  onSaveHistory,
+  onEnterRoom,
+  onOpenUserProfile,
+  onBack,
+}) => {
   const [query, setQuery] = useState('');
-  const matches = rooms.filter(
-    (r) => !query.trim() || r.title.toLowerCase().includes(query.toLowerCase()) || r.hostName.toLowerCase().includes(query.toLowerCase()) || r.id.toLowerCase().includes(query.toLowerCase())
+  const [remoteUser, setRemoteUser] = useState<SocialUser | null>(null);
+  const [remoteRoom, setRemoteRoom] = useState<RoomSummary | null>(null);
+  const [searchingId, setSearchingId] = useState(false);
+
+  const trimmed = query.trim();
+  const qLower = trimmed.toLowerCase();
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!trimmed) {
+      setRemoteUser(null);
+      setRemoteRoom(null);
+      setSearchingId(false);
+      return;
+    }
+    const alreadyLocalUser = users.some(
+      (u) =>
+        (u.accountId && u.accountId.toLowerCase() === qLower) ||
+        u.id.toLowerCase() === qLower
+    );
+    const alreadyLocalRoom = rooms.some(
+      (r) =>
+        (r.roomNumber && r.roomNumber.toLowerCase() === qLower) ||
+        r.id.toLowerCase() === qLower
+    );
+    const looksLikeId = /^[0-9]{6,8}$/.test(trimmed) || /^[a-zA-Z0-9_-]{12,128}$/.test(trimmed);
+    if ((alreadyLocalUser && alreadyLocalRoom) || !looksLikeId) {
+      setRemoteUser(null);
+      setRemoteRoom(null);
+      setSearchingId(false);
+      return;
+    }
+    setSearchingId(true);
+    const timer = window.setTimeout(async () => {
+      const [foundUser, foundRoom] = await Promise.all([
+        alreadyLocalUser ? Promise.resolve(null) : lookupPublicProfileById(trimmed),
+        alreadyLocalRoom ? Promise.resolve(null) : lookupRoomById(trimmed),
+      ]);
+      if (cancelled) return;
+      const mappedUser = foundUser ? mapPublicProfileToSocialUser(foundUser, new Set()) : null;
+      setRemoteUser(mappedUser);
+      if (foundRoom) {
+        setRemoteRoom(mapVoiceRoomDocToSummary(foundRoom, 0));
+      } else if (mappedUser?.ownedRoomId) {
+        const userRoom = await lookupRoomById(mappedUser.ownedRoomId);
+        if (!cancelled) {
+          setRemoteRoom(userRoom ? mapVoiceRoomDocToSummary(userRoom, 0) : null);
+        }
+      } else {
+        setRemoteRoom(null);
+      }
+      if (!cancelled) setSearchingId(false);
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [trimmed, qLower, users, rooms]);
+
+  const localUserMatches = trimmed
+    ? users.filter(
+        (u) =>
+          (u.accountId || '').toLowerCase().includes(qLower) ||
+          (u.ownedRoomNumber || '').toLowerCase().includes(qLower) ||
+          u.name.toLowerCase().includes(qLower) ||
+          u.id.toLowerCase().includes(qLower)
+      )
+    : [];
+
+  const userMatches =
+    remoteUser && !localUserMatches.some((u) => u.id === remoteUser.id)
+      ? [remoteUser, ...localUserMatches]
+      : localUserMatches;
+
+  const matchedUserIds = new Set(userMatches.map((u) => u.id));
+  const matchedUserRoomIds = new Set(
+    userMatches.map((u) => u.ownedRoomId).filter((id): id is string => Boolean(id))
   );
 
+  const localRoomMatches = rooms.filter((r) => {
+    if (!trimmed) return r.listeners > 0;
+    return (
+      (r.roomNumber || '').toLowerCase().includes(qLower) ||
+      r.title.toLowerCase().includes(qLower) ||
+      r.hostName.toLowerCase().includes(qLower) ||
+      r.id.toLowerCase().includes(qLower) ||
+      r.tag.toLowerCase().includes(qLower) ||
+      (r.hostId ? matchedUserIds.has(r.hostId) : false) ||
+      matchedUserRoomIds.has(r.id)
+    );
+  });
+
+  const roomMatches =
+    remoteRoom && !localRoomMatches.some((r) => r.id === remoteRoom.id)
+      ? [remoteRoom, ...localRoomMatches]
+      : localRoomMatches;
+
+  const findRoomForUser = (u: SocialUser): RoomSummary | null => {
+    const direct =
+      rooms.find((r) => r.id === u.ownedRoomId || r.hostId === u.id || r.id === u.id) ||
+      (remoteRoom && (remoteRoom.hostId === u.id || remoteRoom.id === u.ownedRoomId) ? remoteRoom : null);
+    if (direct) return direct;
+    if (u.ownedRoomId || u.ownedRoomNumber) {
+      return {
+        id: u.ownedRoomId || u.id,
+        hostId: u.id,
+        roomNumber: u.ownedRoomNumber,
+        title: `غرفة ${u.name}`,
+        hostName: u.name,
+        country: u.country,
+        category: 'Party',
+        listeners: 0,
+        theme: 'violet',
+        coverType: 'crown',
+        coverSrc: u.avatarSrc,
+        tag: 'مجلس صوتي',
+      };
+    }
+    return null;
+  };
+
   return (
-    <div className="min-h-screen w-full bg-[#060916] pb-12">
+    <div className="min-h-screen w-full bg-[#060916] pb-24">
       <div className="max-w-2xl mx-auto px-4 sm:px-6 pt-4">
         <div className="flex items-center gap-3 mb-6">
           <button
@@ -597,19 +684,28 @@ export const SearchScreen: React.FC<{
           >
             <ChevronRight className="w-6 h-6" />
           </button>
-          <div className="flex-1 h-11 rounded-full bg-white/10 px-4 flex items-center gap-2">
+          <div className="flex-1 h-11 rounded-full bg-white/10 px-4 flex items-center gap-2 border border-white/10 focus-within:border-[#FFD700]/60">
             <Search className="w-4 h-4 text-white/50 shrink-0" />
             <input
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="البحث عن معرف أو غرفة"
+              placeholder="ابحث بآي دي المستخدم أو آي دي الغرفة أو الاسم..."
               className="flex-1 bg-transparent text-sm text-white placeholder:text-white/45 focus:outline-none"
             />
+            {trimmed && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                className="text-xs text-white/50 hover:text-white cursor-pointer px-1"
+              >
+                مسح
+              </button>
+            )}
           </div>
         </div>
 
-        {recentIds.length > 0 && (
+        {recentIds.length > 0 && !trimmed && (
           <section className="mb-7">
             <div className="flex items-center justify-between mb-3">
               <h2 className="text-sm font-bold text-white">البحث عن سجل</h2>
@@ -637,34 +733,138 @@ export const SearchScreen: React.FC<{
           </section>
         )}
 
+        {/* Users Results Section */}
+        {trimmed && (
+          <section className="mb-7">
+            <h2 className="text-sm font-bold text-white mb-3">
+              المستخدمون ({userMatches.length})
+            </h2>
+            {searchingId ? (
+              <div className="py-6 text-center text-xs text-white/55">
+                جارٍ البحث في قاعدة البيانات...
+              </div>
+            ) : userMatches.length === 0 ? (
+              <div className="py-6 text-center text-xs text-white/45 rounded-2xl bg-white/[0.03] border border-white/[0.06]">
+                لا يوجد مستخدم مطابق لـ «{trimmed}»
+              </div>
+            ) : (
+              <div className="divide-y divide-white/[0.07]">
+                {userMatches.map((u) => {
+                  const userRoom = findRoomForUser(u);
+                  return (
+                    <div
+                      key={u.id}
+                      className="w-full py-3.5 flex items-center justify-between gap-2 hover:bg-white/[0.04] px-1 rounded-xl"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSaveHistory?.(u.accountId || u.name);
+                          onOpenUserProfile?.(u);
+                        }}
+                        className="flex-1 flex items-center gap-3 min-w-0 text-right cursor-pointer"
+                      >
+                        <AvatarCircle
+                          src={u.avatarSrc}
+                          alt={u.name}
+                          initials={u.initials}
+                          hue={u.hue}
+                          frameUrl={u.frameUrl}
+                          frameKind={u.frameKind}
+                          sizeClass="w-12 h-12"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <p className="text-sm sm:text-base font-bold text-white truncate">{u.name}</p>
+                            {(u.vipTier ?? 0) > 0 && <VipMiniBadge tier={u.vipTier!} />}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 mt-0.5">
+                            <p className="text-xs text-amber-200/80 tabular-nums" dir="ltr">
+                              ID: {u.accountId || u.id.slice(0, 8)}
+                            </p>
+                            {(userRoom?.roomNumber || u.ownedRoomNumber) && (
+                              <p className="text-[11px] text-purple-300/90 tabular-nums" dir="ltr">
+                                غرفة: {userRoom?.roomNumber || u.ownedRoomNumber}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {userRoom && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSaveHistory?.(userRoom.roomNumber || userRoom.title);
+                              onEnterRoom(userRoom);
+                            }}
+                            className="px-2.5 py-1 rounded-full bg-purple-600/85 hover:bg-purple-500 border border-purple-300/35 text-[11px] font-extrabold text-white cursor-pointer transition-colors"
+                          >
+                            دخول غرفته
+                          </button>
+                        )}
+                        <CountryFlag code={u.country} className="w-5 h-3.5" />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Rooms Results Section */}
         <section>
-          <h2 className="text-sm font-bold text-white mb-3">الغرف النشطة</h2>
-          {matches.length === 0 ? (
-            <div className="py-12 text-center text-sm text-white/45">
-              لا توجد غرف مطابقة حاليًا
+          <h2 className="text-sm font-bold text-white mb-3">
+            {trimmed ? `الغرف (${roomMatches.length})` : `الغرف النشطة (${roomMatches.length})`}
+          </h2>
+          {searchingId && trimmed && roomMatches.length === 0 ? (
+            <div className="py-8 text-center text-xs text-white/55">
+              جارٍ البحث عن الغرفة في قاعدة البيانات...
+            </div>
+          ) : roomMatches.length === 0 ? (
+            <div className="py-10 text-center text-sm text-white/45">
+              {trimmed ? `لا توجد غرفة مطابقة لـ «${trimmed}»` : 'لا توجد غرف نشطة حاليًا'}
             </div>
           ) : (
             <div className="divide-y divide-white/[0.07]">
-              {matches.map((room) => (
+              {roomMatches.map((room) => (
                 <button
                   key={room.id}
                   type="button"
-                  onClick={() => onEnterRoom(room)}
-                  className="w-full py-3.5 flex items-center justify-between gap-3 hover:bg-white/[0.04] cursor-pointer text-right"
+                  onClick={() => {
+                    onSaveHistory?.(room.roomNumber || room.title);
+                    onEnterRoom(room);
+                  }}
+                  className="w-full py-3.5 flex items-center justify-between gap-3 hover:bg-white/[0.04] cursor-pointer text-right px-1 rounded-xl"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="relative w-12 h-12 rounded-full bg-gradient-to-br from-purple-600 to-indigo-950 border border-[#FFD700]/45 flex items-center justify-center text-white font-bold shrink-0">
-                      {room.hostName[0]}
-                      <span className="absolute -bottom-0.5 -left-0.5 w-4 h-4 rounded-full bg-emerald-500 flex items-center justify-center">
-                        <Radio className="w-2.5 h-2.5 text-white" />
-                      </span>
+                    <div className="relative w-12 h-12 rounded-full bg-gradient-to-br from-purple-600 to-indigo-950 border border-[#FFD700]/45 flex items-center justify-center text-white font-bold shrink-0 overflow-hidden">
+                      {room.coverSrc ? (
+                        <RoyalImage src={room.coverSrc} alt={room.title} className="w-full h-full object-cover" />
+                      ) : (
+                        room.hostName[0]
+                      )}
+                      {room.listeners > 0 && (
+                        <span className="absolute -bottom-0.5 -left-0.5 w-4 h-4 rounded-full bg-emerald-500 flex items-center justify-center">
+                          <Radio className="w-2.5 h-2.5 text-white" />
+                        </span>
+                      )}
                     </div>
                     <div className="min-w-0">
                       <p className="text-sm sm:text-base font-bold text-white truncate">{room.title}</p>
-                      <p className="text-xs text-white/55 tabular-nums">{room.listeners.toLocaleString('en-US')} مستمع</p>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-white/55 tabular-nums">
+                        <span>{room.hostName}</span>
+                        {room.roomNumber && (
+                          <span className="text-[#FFE066] font-bold" dir="ltr">
+                            ID: {room.roomNumber}
+                          </span>
+                        )}
+                        <span>· {room.listeners.toLocaleString('en-US')} مستمع</span>
+                      </div>
                     </div>
                   </div>
-                  <CountryFlag code={room.country} className="w-5 h-3.5" />
+                  <CountryFlag code={room.country} className="w-5 h-3.5 shrink-0" />
                 </button>
               ))}
             </div>
@@ -698,8 +898,11 @@ export const UserListScreen: React.FC<{
           <div className="py-16 text-center text-sm text-white/50">لا يوجد مستخدمون في هذه القائمة بعد</div>
         ) : (
           <div className="divide-y divide-white/[0.08]">
-            {users.map((u) => (
-              <div key={u.id} className="py-4 flex items-center justify-between gap-3">
+            {users.map((u, idx) => (
+              <div
+                key={`${u.id}-${u.visitedAtMs ?? u.visitedAt ?? idx}`}
+                className="py-4 flex items-center justify-between gap-3"
+              >
                 <button
                   type="button"
                   onClick={() => onOpenProfile?.(u)}
@@ -710,6 +913,8 @@ export const UserListScreen: React.FC<{
                     alt={u.name}
                     initials={u.initials}
                     hue={u.hue}
+                    frameUrl={u.frameUrl}
+                    frameKind={u.frameKind}
                     sizeClass="w-12 h-12"
                   />
                   <div className="min-w-0">
@@ -718,7 +923,9 @@ export const UserListScreen: React.FC<{
                         {u.name}
                       </span>
                       <CountryFlag code={u.country} className="w-4 h-3" />
-                      {u.vipTier && u.vipTier > 0 && <VipMiniBadge tier={u.vipTier} className="scale-90 origin-right" />}
+                      {(u.vipTier ?? 0) > 0 && (
+                        <VipMiniBadge tier={u.vipTier!} className="scale-90 origin-right" />
+                      )}
                     </div>
                     <p className="text-xs text-white/55 truncate">
                       {kind === 'visitors' ? `وقت الزيارة ${u.visitedAt ?? 'اليوم'}` : u.bio}

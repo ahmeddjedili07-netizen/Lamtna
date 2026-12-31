@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import {
   Power,
   Share2,
@@ -39,32 +39,79 @@ import {
   Check,
   Users,
   LogOut,
+  AlertTriangle,
+  Shrink,
+  Bell,
+  Clock,
+  Upload,
+  Hand,
+  Ban,
+  ArrowDownCircle,
+  Shield,
 } from 'lucide-react';
-import { APP_IMAGES, GIFTS_CATALOG } from '../data/assets';
-import { readAndCompressImage } from '../utils/imageUpload';
+import { APP_IMAGES, GIFTS_CATALOG, LEGACY_PLAIN_ROOM_BG } from '../data/assets';
+import type { AppPricingConfig } from '../lib/pricingConfig';
+import { useLiveKitVoiceRoom } from '../lib/livekitVoice';
+import { uploadUserImageToStorage } from '../services/userMediaUpload';
 import { ClanLevelCard } from '../components/ClanLevelCard';
 import {
   fetchWessalGifts,
   fetchWessalRoomBackgrounds,
+  getCachedWessalGiftsSync,
+  loadCachedWessalGifts,
   matchLegendaryGift,
   WESSAL_GIFT_CATEGORIES,
   type GiftCategoryId,
   type WessalStorageItem,
 } from '../services/wessalStorage';
 import {
+  approveMicRequestInFirestore,
   broadcastRoomGiftEvent,
+  buildDmThreadId,
+  cancelMicRequestInFirestore,
+  formatCompactScore,
+  formatHeartSupportScore,
+  getFridayWeeklySupportWindow,
+  kickAndBlacklistUserFromRoomInFirestore,
   leaveRoomSeatInFirestore,
+  rejectMicRequestInFirestore,
+  removeUserFromMicSeatInFirestore,
+  requestMicSeatInFirestore,
+  sendRoomMessageInFirestore,
   settleLuckyDrawInFirestore,
+  submitUserReport,
+  subscribeDmMessages,
   subscribeLuckyGiftConfigFirestore,
   subscribeLuckyWinners,
+  subscribeRoomBannedUsers,
+  subscribeRoomDoc,
+  subscribeRoomGiftCredits,
   subscribeRoomGiftEvents,
+  subscribeRoomMembers,
+  subscribeRoomMessages,
+  subscribeRoomMicRequests,
   ensurePersonalRoomInFirestore,
   subscribeRoomSeats,
   takeRoomSeatInFirestore,
+  toggleRoomModeratorInFirestore,
+  unbanUserFromRoomInFirestore,
   updateRoomSeatStateInFirestore,
+  type FirestoreDmMessage,
+  type GiftCreditLeaderboardRow,
   type LuckyWinnerDoc,
+  type RoomBannedUserDoc,
+  type RoomChatMessageDoc,
+  type RoomMemberDoc,
+  type RoomMicRequestDoc,
   type RoomSeatDoc,
+  type SystemNotificationDoc,
+  type VoiceRoomDoc,
 } from '../lib/appFirestore';
+import {
+  mergeRealRoomViewers,
+  RoomTrophyRankingModal,
+  RoomViewersListModal,
+} from '../components/RoomTrophyAndViewersModal';
 import {
   LUCKY_GIFTS_CATALOG,
   createDefaultLuckyPrices,
@@ -81,11 +128,21 @@ import {
 } from '../components/LuckyGiftFlightOverlay';
 import { ComboSendButton, triggerLightHaptic } from '../components/ComboSendButton';
 import { SvgaPlayer } from '../components/SvgaPlayer';
-import { AlphaVideoPlayer } from '../components/AlphaVideoPlayer';
+import {
+  AlphaVideoPlayer,
+  preloadGiftMedia,
+  unlockGiftAudioGesture,
+} from '../components/AlphaVideoPlayer';
 import { GiftVideoThumbnail } from '../components/GiftVideoThumbnail';
+import {
+  ALWAYS_CUSTOM_LEGENDARY_KEYS,
+  LegendaryGiftIcon,
+} from '../components/LegendaryGiftIcon';
 import { VoiceWaveRing } from '../components/VoiceWaveRing';
+import { DirectChatScreen, SystemChatScreen } from './MessagesScreen';
 import { isOwnedAssetActive, type OwnedStoreAsset } from '../utils/storeInventory';
 import type {
+  ChatThread,
   MicAppearance,
   MicLayoutCount,
   PkMode,
@@ -106,6 +163,41 @@ import {
   WealthMiniBadge,
 } from '../components/LuxuryAssets';
 
+type PaidRoomBgPlanId = '24h' | '7d';
+
+const PAID_ROOM_BG_PLANS: Record<
+  PaidRoomBgPlanId,
+  { id: PaidRoomBgPlanId; label: string; shortLabel: string; costCoins: number; durationMs: number }
+> = {
+  '24h': {
+    id: '24h',
+    label: '24 ساعة',
+    shortLabel: 'يوم واحد (24 ساعة)',
+    costCoins: 3000,
+    durationMs: 24 * 60 * 60 * 1000,
+  },
+  '7d': {
+    id: '7d',
+    label: 'أسبوع كامل (7 أيام)',
+    shortLabel: 'أسبوع (7 أيام)',
+    costCoins: 20000,
+    durationMs: 7 * 24 * 60 * 60 * 1000,
+  },
+};
+
+function formatRemainingBgTime(expiresAt: number, nowMs: number): string {
+  const diff = Math.max(0, expiresAt - nowMs);
+  const totalMinutes = Math.floor(diff / 60000);
+  const totalHours = Math.floor(totalMinutes / 60);
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  const minutes = totalMinutes % 60;
+  if (days > 0) return `${days} يوم و ${hours} ساعة`;
+  if (hours <= 0 && minutes <= 0) return 'أقل من دقيقة';
+  if (hours <= 0) return `${minutes} دقيقة`;
+  return `${hours} ساعة و ${minutes} دقيقة`;
+}
+
 interface SelectableGift {
   id: string;
   name: string;
@@ -117,6 +209,7 @@ interface SelectableGift {
   previewUrl?: string;
   audioUrl?: string;
   luckyGiftId?: LuckyGiftId;
+  legendaryKey?: string;
 }
 
 interface PlayingGiftItem {
@@ -138,11 +231,24 @@ interface VoiceRoomProps {
   roomId?: string;
   profile: UserProfile;
   coins: number;
+  isInfiniteCoins?: boolean;
+  isOwnerEmail?: boolean;
   roomState: RoomSettingsState;
   users?: SocialUser[];
+  dmThreads?: ChatThread[];
+  unreadNotificationsCount?: number;
+  notifications?: SystemNotificationDoc[];
+  equippedFrame?: OwnedStoreAsset | null;
   equippedWave?: OwnedStoreAsset | null;
   equippedEntry?: OwnedStoreAsset | null;
+  equippedBubble?: OwnedStoreAsset | null;
+  equippedBanner?: OwnedStoreAsset | null;
+  pricingConfig?: AppPricingConfig | null;
   onUpdateRoom: (patch: Partial<RoomSettingsState>) => void;
+  onPurchaseCustomRoomBackground?: (
+    costCoins: number,
+    durationLabel: string,
+  ) => Promise<boolean> | boolean;
   onAddLog: (action: string) => void;
   onSendGift: (
     giftId: string,
@@ -154,14 +260,22 @@ interface VoiceRoomProps {
       roomId?: string;
       unitPrice?: number;
       recipients?: { uid: string; name: string }[];
+      optimisticDeducted?: boolean;
     },
   ) => boolean | Promise<boolean>;
   onCoinsSynced?: (newBalance: number) => void;
   onOpenWallet?: () => void;
   onOpenUserProfile?: (user: SocialUser) => void;
   onOpenChat?: (user: SocialUser) => void;
+  onSendDirectMessage?: (thr: ChatThread, text: string) => Promise<void> | void;
+  onSendDirectImage?: (thr: ChatThread, file: File) => Promise<void> | void;
+  onSendDirectVoice?: (thr: ChatThread, blob: Blob, mimeType: string, durationSec: number) => Promise<void> | void;
+  onMarkDmThreadRead?: (threadId: string) => void;
+  onMarkNotificationRead?: (notifId: string) => void;
   onToggleFollow?: (userId: string) => void;
+  onBlockUser?: (user: SocialUser) => void;
   onToast: (msg: string) => void;
+  onMinimize?: () => void;
   onExit: () => void;
 }
 
@@ -169,37 +283,112 @@ const MIC_LAYOUTS: MicLayoutCount[] = [5, 9, 10, 15, 17, 20, 24, 30];
 const PK_MODES: PkMode[] = ['1V1 PK', '4V4 PK', '6V6 PK', '9V9 PK'];
 const REACTIONS = ['smile', 'heart', 'clap', 'fire', 'star', 'music'];
 
+const toVisualKind = (k?: string): 'svga' | 'video' | 'image' | undefined =>
+  k === 'svga' || k === 'video' || k === 'image' ? k : undefined;
+
 export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
   roomId = '__default__',
   profile,
   coins,
+  isInfiniteCoins = false,
+  isOwnerEmail = false,
   roomState,
   users = [],
+  dmThreads = [],
+  unreadNotificationsCount = 0,
+  notifications = [],
+  equippedFrame = null,
   equippedWave = null,
   equippedEntry = null,
+  equippedBubble = null,
+  equippedBanner = null,
+  pricingConfig = null,
   onUpdateRoom,
+  onPurchaseCustomRoomBackground,
   onAddLog,
   onSendGift,
   onCoinsSynced,
   onOpenWallet,
   onOpenUserProfile,
   onOpenChat,
+  onSendDirectMessage,
+  onSendDirectImage,
+  onSendDirectVoice,
+  onMarkDmThreadRead,
+  onMarkNotificationRead,
   onToggleFollow,
+  onBlockUser,
   onToast,
+  onMinimize,
   onExit,
 }) => {
+  const activeFrame = isOwnedAssetActive(equippedFrame) ? equippedFrame : null;
   const activeWave = isOwnedAssetActive(equippedWave) ? equippedWave : null;
   const activeEntry = isOwnedAssetActive(equippedEntry) ? equippedEntry : null;
-  const [showEntryBanner, setShowEntryBanner] = useState<boolean>(!!activeEntry);
+  const activeBubble = isOwnedAssetActive(equippedBubble) ? equippedBubble : null;
+  const activeBanner = isOwnedAssetActive(equippedBanner) ? equippedBanner : null;
+
+  // Play entry banner (1.0s in -> 2.6s hold -> 0.6s out = 4.2s, strictly synced with avatar) & animated room entry ONCE per room entry
+  const playedEntryForRoomRef = useRef<string | null>(null);
+  const [activeBannerDisplay, setActiveBannerDisplay] = useState<{
+    key: string;
+    banner: OwnedStoreAsset;
+  } | null>(null);
+  const [bannerMediaReady, setBannerMediaReady] = useState(false);
+  const [activeEntryDisplay, setActiveEntryDisplay] = useState<{
+    key: string;
+    entry: OwnedStoreAsset;
+  } | null>(null);
+
   useEffect(() => {
-    if (!activeEntry) {
-      setShowEntryBanner(false);
-      return;
+    if (playedEntryForRoomRef.current === roomId) return;
+    playedEntryForRoomRef.current = roomId;
+
+    const timers: number[] = [];
+
+    if (activeBanner) {
+      setBannerMediaReady(false);
+      setActiveBannerDisplay({ key: `bnr-${roomId}-${Date.now()}`, banner: activeBanner });
+      // Fallback safety so banner still glides in smoothly if asset load event is delayed
+      timers.push(
+        window.setTimeout(() => {
+          setBannerMediaReady(true);
+        }, 700),
+      );
+    } else {
+      setActiveBannerDisplay(null);
+      setBannerMediaReady(false);
     }
-    setShowEntryBanner(true);
-    const t = window.setTimeout(() => setShowEntryBanner(false), 6500);
+
+    if (activeEntry) {
+      setActiveEntryDisplay({ key: `ent-${roomId}-${Date.now()}`, entry: activeEntry });
+      const maxEntryMs =
+        activeEntry.kind === 'video' ? 16000 : activeEntry.kind === 'svga' ? 10000 : 4500;
+      timers.push(
+        window.setTimeout(() => {
+          setActiveEntryDisplay(null);
+        }, maxEntryMs),
+      );
+    } else {
+      setActiveEntryDisplay(null);
+    }
+
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+    };
+    // Intentionally keyed ONLY on roomId so state changes never replay entry inside the room
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomId]);
+
+  // Auto-dismiss entry banner strictly 4.3s AFTER both banner artwork & avatar start sliding together
+  useEffect(() => {
+    if (!activeBannerDisplay || !bannerMediaReady) return;
+    const t = window.setTimeout(() => {
+      setActiveBannerDisplay(null);
+      setBannerMediaReady(false);
+    }, 4350);
     return () => window.clearTimeout(t);
-  }, [activeEntry?.fullPath]);
+  }, [activeBannerDisplay?.key, bannerMediaReady]);
   const [miniProfileUser, setMiniProfileUser] = useState<SocialUser | null>(null);
   const [chatTab, setChatTab] = useState<'all' | 'chat' | 'gifts'>('all');
   const [inputText, setInputText] = useState('');
@@ -231,6 +420,11 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
   const [showReactionTray, setShowReactionTray] = useState(false);
   const [showMusicSheet, setShowMusicSheet] = useState(false);
   const [showShareSheet, setShowShareSheet] = useState(false);
+  const [showExitMenu, setShowExitMenu] = useState(false);
+  const [showReportModal, setShowReportModal] = useState(false);
+  const [reportReason, setReportReason] = useState('محتوى غير لائق داخل الغرفة');
+  const [reportDetails, setReportDetails] = useState('');
+  const [reportSubmitting, setReportSubmitting] = useState(false);
   const [roomSubPage, setRoomSubPage] = useState<'menu' | 'name' | 'topic' | 'admins' | 'logs' | 'banned' | null>(null);
   const [nameDraft, setNameDraft] = useState(roomState.roomName);
   const [topicDraft, setTopicDraft] = useState(roomState.roomTopic);
@@ -246,6 +440,62 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
   // Real-time Firestore mic seat occupants (zero fake occupants!)
   const [liveSeats, setLiveSeats] = useState<Record<number, RoomSeatDoc>>({});
   const [selectedRecipientSeats, setSelectedRecipientSeats] = useState<number[]>([]);
+  const [allSeatsMode, setAllSeatsMode] = useState<boolean>(false);
+
+  // In-room Messages overlay (read & reply to DMs without leaving the Voice Room!)
+  const [inRoomMessagesView, setInRoomMessagesView] = useState<
+    null | 'list' | { type: 'chat'; threadId: string; peerDraft?: SocialUser } | { type: 'system'; kind: 'system' | 'team' }
+  >(null);
+  const [inRoomDmMessages, setInRoomDmMessages] = useState<FirestoreDmMessage[]>([]);
+
+  // Paid custom room background state (24h = 3,000 coins | 7 days = 20,000 coins)
+  const [selectedPaidBgPlan, setSelectedPaidBgPlan] = useState<PaidRoomBgPlanId>('24h');
+  const [uploadingPaidBg, setUploadingPaidBg] = useState(false);
+  const [bgNowTick, setBgNowTick] = useState(() => Date.now());
+  const paidRoomBgInputRef = useRef<HTMLInputElement>(null);
+
+  const totalUnreadDmCount = dmThreads.reduce((sum, t) => sum + (t.unread || 0), 0);
+  const totalInRoomMessagesBadge = totalUnreadDmCount + unreadNotificationsCount;
+
+  // Live subscription to active DM thread opened inside the in-room Messages overlay
+  const activeInRoomThreadId =
+    inRoomMessagesView && typeof inRoomMessagesView === 'object' && inRoomMessagesView.type === 'chat'
+      ? inRoomMessagesView.threadId
+      : null;
+
+  useEffect(() => {
+    if (!activeInRoomThreadId) {
+      setInRoomDmMessages([]);
+      return;
+    }
+    onMarkDmThreadRead?.(activeInRoomThreadId);
+    const unsub = subscribeDmMessages(activeInRoomThreadId, (msgs) => {
+      setInRoomDmMessages(msgs);
+    });
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeInRoomThreadId]);
+
+  // Automatic expiration watcher for paid custom room background ONLY (reverts to default Lion background, never touches roomCover)
+  useEffect(() => {
+    const expiresAt = roomState.roomBackgroundExpiresAt;
+    if (!expiresAt || expiresAt <= 0) return;
+
+    const checkExpiry = () => {
+      const now = Date.now();
+      setBgNowTick(now);
+      if (now >= expiresAt) {
+        onUpdateRoom({ roomBackground: APP_IMAGES.lionRoomBg, roomBackgroundExpiresAt: 0 });
+        onAddLog('انتهت مدة خلفية الروم المدفوعة وتمت العودة تلقائياً لخلفية الأسد الافتراضية');
+        onToast('انتهت مدة خلفية الروم المدفوعة وعادت الغرفة تلقائياً إلى خلفية الأسد');
+      }
+    };
+
+    checkExpiry();
+    const timer = window.setInterval(checkExpiry, 30000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomState.roomBackgroundExpiresAt]);
 
   // Lucky Gifts config, real winners feed & interactive flight overlay
   const [luckyConfig, setLuckyConfig] = useState<LuckyGiftConfig>({
@@ -324,38 +574,66 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
   const [roomBgItems, setRoomBgItems] = useState<WessalStorageItem[]>([]);
   const [roomBgStatus, setRoomBgStatus] = useState<'idle' | 'loading' | 'ok' | 'empty' | 'unauthorized' | 'error'>('idle');
   const [giftTrayTab, setGiftTrayTab] = useState<'default' | 'lucky_system' | GiftCategoryId>('default');
-  const [storageLegendaryGifts, setStorageLegendaryGifts] = useState<WessalStorageItem[]>([]);
-  const [storageGiftCategories, setStorageGiftCategories] = useState<Record<GiftCategoryId, WessalStorageItem[]>>({
-    legendary: [],
-    countries: [],
-    custom: [],
-    girls: [],
-    love: [],
-    lucky: [],
-    occasions: [],
-    normal: [],
-  });
-  const [storageGiftStatus, setStorageGiftStatus] = useState<'idle' | 'loading' | 'ok' | 'empty' | 'unauthorized' | 'error'>('idle');
+  const initialCachedGifts = getCachedWessalGiftsSync();
+  const [storageLegendaryGifts, setStorageLegendaryGifts] = useState<WessalStorageItem[]>(
+    () => initialCachedGifts?.legendaryItems ?? [],
+  );
+  const [storageGiftCategories, setStorageGiftCategories] = useState<Record<GiftCategoryId, WessalStorageItem[]>>(
+    () =>
+      initialCachedGifts?.categories ?? {
+        legendary: [],
+        countries: [],
+        custom: [],
+        girls: [],
+        love: [],
+        lucky: [],
+        occasions: [],
+        normal: [],
+      },
+  );
+  const [storageGiftStatus, setStorageGiftStatus] = useState<'idle' | 'loading' | 'ok' | 'empty' | 'unauthorized' | 'error'>(
+    () => (initialCachedGifts && initialCachedGifts.status === 'ok' ? 'ok' : 'idle'),
+  );
   const [storageGiftError, setStorageGiftError] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const roomCoverInputRef = useRef<HTMLInputElement>(null);
 
-  const enqueueGiftPlayback = (item: PlayingGiftItem) => {
+  const activeGiftRef = useRef<PlayingGiftItem | null>(null);
+  activeGiftRef.current = activeGift;
+
+  const enqueueGiftPlayback = useCallback((item: PlayingGiftItem) => {
+    if (!activeGiftRef.current) {
+      activeGiftRef.current = item;
+      setActiveGift(item);
+      return;
+    }
     setGiftQueue((prev) => [...prev.slice(-10), item]);
-  };
+  }, []);
 
   const finishActiveGift = () => {
     if (giftTimerRef.current !== null) {
       window.clearTimeout(giftTimerRef.current);
       giftTimerRef.current = null;
     }
+    activeGiftRef.current = null;
     setActiveGift(null);
   };
+
+  // Warm-preload selected gift video & companion audio while user browses the gift tray
+  useEffect(() => {
+    if (!showGiftTray || !selectedGift) return;
+    if (selectedGift.kind === 'video' && selectedGift.url) {
+      preloadGiftMedia(selectedGift.url, selectedGift.audioUrl);
+    } else if (selectedGift.audioUrl) {
+      preloadGiftMedia(undefined, selectedGift.audioUrl);
+    }
+  }, [showGiftTray, selectedGift]);
 
   useEffect(() => {
     if (activeGift || giftQueue.length === 0) return;
     const [next, ...rest] = giftQueue;
     setGiftQueue(rest);
+    activeGiftRef.current = next;
     setActiveGift(next);
   }, [activeGift, giftQueue]);
 
@@ -365,9 +643,10 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
       window.clearTimeout(giftTimerRef.current);
     }
 
-    // Play companion audio.mp3 track when a gift folder includes separate sound
+    // For video gifts, AlphaVideoPlayer tightly locks companion audio to the exact video frame clock.
+    // Only play standalone companion audio here for SVGA / image gifts that have no video element.
     let companionAudio: HTMLAudioElement | null = null;
-    if (activeGift.audioUrl && roomState.giftSounds) {
+    if (!activeGift.videoUrl && activeGift.audioUrl && roomState.giftSounds) {
       try {
         companionAudio = new Audio(activeGift.audioUrl);
         companionAudio.volume = 1;
@@ -386,6 +665,7 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
           ? 4500
           : 2800;
     giftTimerRef.current = window.setTimeout(() => {
+      activeGiftRef.current = null;
       setActiveGift(null);
       giftTimerRef.current = null;
     }, maxMs);
@@ -465,12 +745,130 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
       void ensurePersonalRoomInFirestore(roomId, {
         uid: profile.id,
         name: profile.name,
+        accountId: profile.accountId,
         country: profile.country,
         title: roomState.roomName,
+        coverUrl: roomState.roomCover,
       });
     }
     return subscribeRoomSeats(roomId, setLiveSeats);
   }, [roomId, isFirestoreRoom, profile.id]);
+
+  // Real-time room viewers (/rooms/{roomId}/members), synced doc, chat messages, mic requests, blacklist & per-room gift support credits
+  const [liveRoomDoc, setLiveRoomDoc] = useState<VoiceRoomDoc | null>(null);
+  const [roomMembers, setRoomMembers] = useState<RoomMemberDoc[]>([]);
+  const [roomGiftCredits, setRoomGiftCredits] = useState<GiftCreditLeaderboardRow[]>([]);
+  const [firestoreMessages, setFirestoreMessages] = useState<RoomChatMessageDoc[]>([]);
+  const [micRequests, setMicRequests] = useState<RoomMicRequestDoc[]>([]);
+  const [roomBannedUsers, setRoomBannedUsers] = useState<RoomBannedUserDoc[]>([]);
+  const [showMicRequestsDrawer, setShowMicRequestsDrawer] = useState(false);
+  const [supportClockMs, setSupportClockMs] = useState<number>(() => Date.now());
+  const [showRoomTrophyModal, setShowRoomTrophyModal] = useState(false);
+  const [showRoomViewersModal, setShowRoomViewersModal] = useState(false);
+  const sentJoinForRoomRef = useRef<string | null>(null);
+  const seenPendingReqIdsRef = useRef<Set<string>>(new Set());
+  const handledMyReqStatusRef = useRef<string>('');
+  const ejectedSelfRef = useRef<boolean>(false);
+
+  // Tick every 30s so weekly mic support automatically rolls over to 0 at Friday 00:00 AST
+  useEffect(() => {
+    const id = window.setInterval(() => setSupportClockMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const fridayWeekWindow = useMemo(
+    () => getFridayWeeklySupportWindow(supportClockMs),
+    [supportClockMs],
+  );
+
+  useEffect(() => {
+    setLiveRoomDoc(null);
+    setRoomMembers([]);
+    setRoomGiftCredits([]);
+    setFirestoreMessages([]);
+    setMicRequests([]);
+    setRoomBannedUsers([]);
+    seenPendingReqIdsRef.current.clear();
+    handledMyReqStatusRef.current = '';
+    ejectedSelfRef.current = false;
+    if (!isFirestoreRoom) {
+      return;
+    }
+    const unsubRoom = subscribeRoomDoc(roomId, setLiveRoomDoc);
+    const unsubMembers = subscribeRoomMembers(roomId, setRoomMembers);
+    const unsubCredits = subscribeRoomGiftCredits(roomId, setRoomGiftCredits);
+    const unsubMessages = subscribeRoomMessages(roomId, setFirestoreMessages);
+    const unsubMicReqs = subscribeRoomMicRequests(roomId, setMicRequests);
+    const unsubBanned = subscribeRoomBannedUsers(roomId, setRoomBannedUsers);
+    return () => {
+      unsubRoom();
+      unsubMembers();
+      unsubCredits();
+      unsubMessages();
+      unsubMicReqs();
+      unsubBanned();
+    };
+  }, [roomId, isFirestoreRoom]);
+
+  const roomHostId = liveRoomDoc?.hostId || roomState.hostId || (roomId === profile.id ? profile.id : '');
+  const roomModerators = useMemo(() => liveRoomDoc?.moderators ?? [], [liveRoomDoc?.moderators]);
+  const isHost = Boolean(profile.id && (roomHostId === profile.id || roomId === profile.id));
+  const isModerator = Boolean(profile.id && roomModerators.includes(profile.id));
+  const isHostOrMod = isHost || isModerator || Boolean(isOwnerEmail);
+  const effectiveLockedSeats = liveRoomDoc?.lockedSeats ?? roomState.lockedSeats;
+  const effectiveTextChatEnabled = liveRoomDoc?.textChatEnabled ?? roomState.textChatEnabled;
+  const pendingMicRequests = useMemo(
+    () => micRequests.filter((r) => r.status === 'pending'),
+    [micRequests],
+  );
+  const myMicRequest = useMemo(
+    () => micRequests.find((r) => r.uid === profile.id) ?? null,
+    [micRequests, profile.id],
+  );
+
+  // Announce join once per room session in synced Firestore chat so everyone sees who entered
+  useEffect(() => {
+    if (!isFirestoreRoom || !profile.id || sentJoinForRoomRef.current === roomId) return;
+    sentJoinForRoomRef.current = roomId;
+    void sendRoomMessageInFirestore({
+      roomId,
+      senderUid: profile.id,
+      senderAccountId: profile.accountId,
+      senderName: profile.name,
+      senderAvatar: profile.avatar,
+      senderVipTier: profile.vipTier,
+      senderRole: isHost ? 'host' : isModerator ? 'mod' : 'guest',
+      text: 'انضم إلى الغرفة الآن',
+      type: 'join',
+    });
+  }, [isFirestoreRoom, roomId, profile.id, profile.accountId, profile.name, profile.avatar, profile.vipTier, isHost, isModerator]);
+
+  // Notify host/mods immediately when a new guest requests a mic seat
+  useEffect(() => {
+    if (!isHostOrMod) return;
+    pendingMicRequests.forEach((req) => {
+      const key = `${req.uid}:${req.seatNum}:${req.updatedAt?.toMillis?.() ?? 0}`;
+      if (!seenPendingReqIdsRef.current.has(key)) {
+        seenPendingReqIdsRef.current.add(key);
+        onToast(`طلب مايك جديد من ${req.name} على الميكروفون (${req.seatNum})`);
+      }
+    });
+  }, [isHostOrMod, pendingMicRequests, onToast]);
+
+  // Notify guest immediately when host/mod approves or rejects their mic request
+  useEffect(() => {
+    if (!isFirestoreRoom || !myMicRequest || myMicRequest.status === 'pending') return;
+    const key = `${myMicRequest.status}:${myMicRequest.updatedAt?.toMillis?.() ?? 0}`;
+    if (handledMyReqStatusRef.current === key) return;
+    handledMyReqStatusRef.current = key;
+    if (myMicRequest.status === 'approved') {
+      onToast(`تم قبول طلبك! أنت الآن على الميكروفون (${myMicRequest.seatNum})`);
+      void cancelMicRequestInFirestore(roomId, profile.id);
+    } else if (myMicRequest.status === 'rejected') {
+      onToast('تم رفض طلبك للصعود إلى الميكروفون');
+      void cancelMicRequestInFirestore(roomId, profile.id);
+    }
+  }, [isFirestoreRoom, myMicRequest, roomId, profile.id, onToast]);
 
   // Live subscription to Lucky Gifts config & real winners log
   useEffect(() => {
@@ -501,14 +899,27 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
     setRoomBgStatus(res.status);
   };
 
-  const loadStorageRoomGifts = async () => {
-    setStorageGiftStatus('loading');
+  const loadStorageRoomGifts = async (force = false) => {
     setStorageGiftError(null);
-    const res = await fetchWessalGifts();
-    setStorageLegendaryGifts(res.legendaryItems);
-    setStorageGiftCategories(res.categories);
-    setStorageGiftError(res.errorMessage || null);
-    setStorageGiftStatus(res.status);
+    if (!force) {
+      const cached = await loadCachedWessalGifts();
+      if (cached && cached.status === 'ok') {
+        setStorageLegendaryGifts(cached.legendaryItems);
+        setStorageGiftCategories(cached.categories);
+        setStorageGiftStatus('ok');
+      } else {
+        setStorageGiftStatus('loading');
+      }
+    } else {
+      setStorageGiftStatus('loading');
+    }
+    const res = await fetchWessalGifts(force);
+    if (res.status === 'ok' || storageLegendaryGifts.length === 0) {
+      setStorageLegendaryGifts(res.legendaryItems);
+      setStorageGiftCategories(res.categories);
+      setStorageGiftError(res.errorMessage || null);
+      setStorageGiftStatus(res.status);
+    }
   };
 
   useEffect(() => {
@@ -517,23 +928,83 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
     }
   }, [showRoomBgSheet, roomBgStatus]);
 
+  // Hydrate immediately from encrypted cache & silently sync fresh gifts on room mount
   useEffect(() => {
-    if (showGiftTray && storageGiftStatus === 'idle') {
-      void loadStorageRoomGifts();
-    }
-  }, [showGiftTray, storageGiftStatus]);
+    void loadStorageRoomGifts(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleRoomCoverFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    onToast('جارٍ رفع صورة الغرفة إلى Firebase...');
     try {
-      const dataUrl = await readAndCompressImage(file, 640, 0.8);
-      onUpdateRoom({ roomCover: dataUrl });
-      onAddLog('تحديث صورة الغرفة من المعرض');
-      onToast('تم تحديث صورة الغرفة بنجاح');
-    } catch {
-      onToast('تعذر تحميل صورة الغرفة');
+      const downloadUrl = await uploadUserImageToStorage(
+        'rooms',
+        roomId || profile.id || 'room',
+        file,
+        1280
+      );
+      // صورة الغرفة فقط — لا تغيّر خلفية المايكات أبداً
+      onUpdateRoom({ roomCover: downloadUrl });
+      onAddLog('تحديث صورة الغرفة وحفظها في Firebase');
+      onToast('تم رفع وحفظ صورة الغرفة في Firebase بنجاح');
+    } catch (err) {
+      console.error('Room cover upload failed:', err);
+      onToast('تعذر رفع صورة الغرفة إلى Firebase Storage — تأكد من السماح بالرفع داخل lamtna_uploads/');
+    }
+  };
+
+  const handlePaidCustomRoomBgFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || uploadingPaidBg) return;
+
+    const plan = PAID_ROOM_BG_PLANS[selectedPaidBgPlan];
+    if (!isInfiniteCoins && coins < plan.costCoins) {
+      setShowLowBalanceModal(true);
+      onToast(
+        `رصيدك غير كافٍ — تحتاج إلى ${plan.costCoins.toLocaleString('en-US')} كوينز لخلفية ${plan.label}`,
+      );
+      return;
+    }
+
+    setUploadingPaidBg(true);
+    try {
+      const downloadUrl = await uploadUserImageToStorage(
+        'rooms',
+        `${roomId || profile.id || 'room'}_bg`,
+        file,
+        1280,
+      );
+      if (!isInfiniteCoins && onPurchaseCustomRoomBackground) {
+        const paid = await onPurchaseCustomRoomBackground(plan.costCoins, plan.label);
+        if (!paid) {
+          setUploadingPaidBg(false);
+          return;
+        }
+      }
+      const expiresAt = Date.now() + plan.durationMs;
+      setBgNowTick(Date.now());
+      // خلفية المايكات فقط — لا تغيّر صورة الغرفة (roomCover) أبداً
+      onUpdateRoom({ roomBackground: downloadUrl, roomBackgroundExpiresAt: expiresAt });
+      onAddLog(
+        isInfiniteCoins
+          ? `تفعيل خلفية روم مخصصة للمالك (${plan.label})`
+          : `تفعيل خلفية روم مخصصة لمدة ${plan.label} مقابل ${plan.costCoins.toLocaleString('en-US')} كوينز`,
+      );
+      setShowRoomBgSheet(false);
+      onToast(
+        isInfiniteCoins
+          ? `تم تفعيل خلفية الروم خلف المايكات بنجاح (${plan.label})`
+          : `تم تفعيل خلفية الروم الخاصة لمدة ${plan.label} (-${plan.costCoins.toLocaleString('en-US')} كوينز)`,
+      );
+    } catch (err) {
+      console.error('Paid room background upload failed:', err);
+      onToast('تعذر رفع خلفية الروم الخاصة — حاول مرة أخرى');
+    } finally {
+      setUploadingPaidBg(false);
     }
   };
 
@@ -544,7 +1015,18 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
   // Effective mic occupants strictly reflect real Firebase accounts in Firestore rooms
   const effectiveSeats: Record<
     number,
-    { uid?: string; accountId?: string; name: string; avatar: string; muted: boolean; reaction?: string }
+    {
+      uid?: string;
+      accountId?: string;
+      name: string;
+      avatar: string;
+      muted: boolean;
+      reaction?: string;
+      frameUrl?: string;
+      frameKind?: 'svga' | 'video' | 'image';
+      waveUrl?: string;
+      waveKind?: 'svga' | 'video' | 'image';
+    }
   > = isFirestoreRoom
     ? Object.fromEntries(
         Object.entries(liveSeats).map(([k, seat]) => [
@@ -556,10 +1038,50 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
             avatar: seat.avatar || '',
             muted: seat.muted,
             reaction: seat.reaction || undefined,
+            frameUrl: seat.frameUrl || undefined,
+            frameKind: seat.frameKind,
+            waveUrl: seat.waveUrl || undefined,
+            waveKind: seat.waveKind,
           },
         ]),
       )
     : roomState.seatOccupants;
+
+  const realRoomViewers = useMemo(
+    () =>
+      mergeRealRoomViewers({
+        members: roomMembers,
+        seats: effectiveSeats,
+        users,
+        currentProfile: profile,
+      }),
+    [roomMembers, effectiveSeats, users, profile],
+  );
+
+  const roomTotalSupportCoins = useMemo(
+    () => roomGiftCredits.reduce((acc, row) => acc + row.diamondsAwarded, 0),
+    [roomGiftCredits],
+  );
+
+  // Real weekly support coins per user INSIDE THIS ROOM ONLY (sent + received real coin gifts in this room since Friday 00:00 AST, no double-count on self-gifts)
+  const weeklySupportByUid = useMemo(() => {
+    const totals: Record<string, number> = {};
+    for (const row of roomGiftCredits) {
+      if (row.roomId !== roomId) continue;
+      if (row.createdAtMs < fridayWeekWindow.startMs || row.createdAtMs >= fridayWeekWindow.endMs) {
+        continue;
+      }
+      const coins = Math.max(0, Math.floor(row.diamondsAwarded || 0));
+      if (coins <= 0) continue;
+      if (row.recipientUid) {
+        totals[row.recipientUid] = (totals[row.recipientUid] || 0) + coins;
+      }
+      if (row.senderUid && row.senderUid !== row.recipientUid) {
+        totals[row.senderUid] = (totals[row.senderUid] || 0) + coins;
+      }
+    }
+    return totals;
+  }, [roomGiftCredits, roomId, fridayWeekWindow.startMs, fridayWeekWindow.endMs]);
 
   const occupiedMicRecipients: LuckyRecipientSnapshot[] = Object.entries(effectiveSeats)
     .map(([seatKey, occ]) => ({
@@ -588,14 +1110,61 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
     )?.[0] ?? 0,
   );
 
+  // LiveKit real-time voice room connection (listen immediately on join, publish mic strictly when seated & unmuted)
+  const { activeSpeakerIds, unlockAudio, disconnectVoice } =
+    useLiveKitVoiceRoom({
+      roomId,
+      displayName: profile.name,
+      enabled: Boolean(roomId && roomId !== '__default__' && profile.id),
+      isOnMicSeat: mySeatNumber > 0,
+      isMuted: myMuted,
+      onNotify: onToast,
+    });
+
+  // Real-time Kick / Blacklist enforcement: eject user immediately if added to /rooms/{roomId}/banned
+  useEffect(() => {
+    if (!isFirestoreRoom || !profile.id || isHost || isOwnerEmail || ejectedSelfRef.current) return;
+    const isMeBanned = roomBannedUsers.some((b) => b.uid === profile.id);
+    if (isMeBanned) {
+      ejectedSelfRef.current = true;
+      void disconnectVoice();
+      onToast('تم طردك من الغرفة وإضافتك إلى القائمة السوداء');
+      onExit();
+    }
+  }, [isFirestoreRoom, profile.id, isHost, isOwnerEmail, roomBannedUsers, disconnectVoice, onToast, onExit]);
+
+  // Keep live Firestore mic seat in sync when user equips/unequips Frame or Voice Wave
+  useEffect(() => {
+    if (!isFirestoreRoom || mySeatNumber <= 0) return;
+    const fUrl = activeFrame?.url || '';
+    const fKind = toVisualKind(activeFrame?.kind);
+    const wUrl = activeWave?.url || '';
+    const wKind = toVisualKind(activeWave?.kind);
+    void updateRoomSeatStateInFirestore(roomId, mySeatNumber, {
+      frameUrl: fUrl,
+      ...(fKind ? { frameKind: fKind } : {}),
+      waveUrl: wUrl,
+      ...(wKind ? { waveKind: wKind } : {}),
+    });
+  }, [isFirestoreRoom, roomId, mySeatNumber, activeFrame?.url, activeFrame?.kind, activeWave?.url, activeWave?.kind]);
+
   const selectedRecipientsList: LuckyRecipientSnapshot[] = occupiedMicRecipients.filter((r) =>
     selectedRecipientSeats.includes(r.seatNum),
   );
+  // "كل المقاعد" ONLY activates when the user explicitly clicks the "كل المقاعد" button — never when manually tapping individual avatars!
   const allOccupiedSelected =
+    allSeatsMode &&
     occupiedMicRecipients.length > 0 &&
     selectedRecipientsList.length === occupiedMicRecipients.length;
 
+  useEffect(() => {
+    if (occupiedMicRecipients.length === 0 && allSeatsMode) {
+      setAllSeatsMode(false);
+    }
+  }, [occupiedMicRecipients.length, allSeatsMode]);
+
   const toggleRecipientSeat = (seatNum: number) => {
+    setAllSeatsMode(false);
     setSelectedRecipientSeats((prev) =>
       prev.includes(seatNum) ? prev.filter((s) => s !== seatNum) : [...prev, seatNum],
     );
@@ -604,23 +1173,93 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
   const toggleAllOccupiedSeats = () => {
     if (occupiedMicRecipients.length === 0) return;
     if (allOccupiedSelected) {
+      setAllSeatsMode(false);
       setSelectedRecipientSeats([]);
     } else {
+      setAllSeatsMode(true);
       setSelectedRecipientSeats(occupiedMicRecipients.map((r) => r.seatNum));
     }
   };
 
-  const visibleMessages = messages.filter((m) => {
+  // Merge real-time Firestore room chat with local gift/welcome messages so all devices see text live!
+  const mergedMessages: RoomChatMessage[] = useMemo(() => {
+    if (!isFirestoreRoom) return messages;
+    const synced: RoomChatMessage[] = firestoreMessages.map((m) => {
+      const matched = users.find((u) => u.id === m.senderUid);
+      const isMe = m.senderUid === profile.id;
+      return {
+        id: m.id,
+        sender: isMe ? profile.name : matched?.name || m.senderName,
+        senderUid: m.senderUid,
+        senderAvatar: isMe ? profile.avatar : matched?.avatarSrc || m.senderAvatar || '',
+        senderFrameUrl: isMe
+          ? activeFrame?.url || profile.frameUrl
+          : matched?.frameUrl,
+        senderFrameKind: isMe
+          ? toVisualKind(activeFrame?.kind) || profile.frameKind
+          : matched?.frameKind,
+        bubbleUrl: isMe ? activeBubble?.url || profile.bubbleUrl : undefined,
+        kind: m.type,
+        text: m.text,
+        vipTier: isMe ? profile.vipTier : matched?.vipTier ?? m.senderVipTier,
+        wealthLevel: isMe ? profile.wealthLevel : matched?.wealthLevel,
+      };
+    });
+    const localGiftAndWelcome = messages.filter(
+      (m) => m.id === 'rc-welcome' || m.kind === 'gift',
+    );
+    return [...localGiftAndWelcome, ...synced];
+  }, [
+    isFirestoreRoom,
+    firestoreMessages,
+    messages,
+    users,
+    profile.id,
+    profile.name,
+    profile.avatar,
+    profile.frameUrl,
+    profile.frameKind,
+    profile.bubbleUrl,
+    profile.vipTier,
+    profile.wealthLevel,
+    activeFrame?.url,
+    activeFrame?.kind,
+    activeBubble?.url,
+  ]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [mergedMessages.length]);
+
+  const visibleMessages = mergedMessages.filter((m) => {
     if (chatTab === 'all') return true;
     if (chatTab === 'chat') return m.kind === 'chat' || m.kind === 'join';
     return m.kind === 'gift' || m.kind === 'system';
   });
 
-  const handleSendMessage = () => {
+  const handleSendMessage = async () => {
     const trimmed = inputText.trim();
     if (!trimmed) return;
-    if (!roomState.textChatEnabled) {
+    if (!effectiveTextChatEnabled && !isHostOrMod) {
       onToast('الدردشة الكتابية مغلقة حاليًا من إعدادات الغرفة');
+      return;
+    }
+    setInputText('');
+    if (isFirestoreRoom && profile.id) {
+      const ok = await sendRoomMessageInFirestore({
+        roomId,
+        senderUid: profile.id,
+        senderAccountId: profile.accountId,
+        senderName: profile.name,
+        senderAvatar: profile.avatar,
+        senderVipTier: profile.vipTier,
+        senderRole: isHost ? 'host' : isModerator ? 'mod' : 'guest',
+        text: trimmed,
+        type: 'chat',
+      });
+      if (!ok) {
+        onToast('تعذر إرسال الرسالة — تحقق من الاتصال أو الصلاحيات');
+      }
       return;
     }
     setMessages((prev) => [
@@ -628,18 +1267,56 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
       {
         id: `m-${Date.now()}`,
         sender: profile.name,
+        senderUid: profile.id,
         senderAvatar: profile.avatar,
+        senderFrameUrl: activeFrame?.url || profile.frameUrl,
+        senderFrameKind: toVisualKind(activeFrame?.kind) || profile.frameKind,
+        bubbleUrl: activeBubble?.url || profile.bubbleUrl,
         kind: 'chat',
         text: trimmed,
         vipTier: profile.vipTier,
         wealthLevel: profile.wealthLevel,
       },
     ]);
-    setInputText('');
+  };
+
+  const handleRequestMicSeat = async (seat: number) => {
+    if (effectiveLockedSeats.includes(seat)) {
+      onToast('هذا الميكروفون مقفل حاليًا');
+      setSelectedSeat(null);
+      return;
+    }
+    const existing = effectiveSeats[seat];
+    if (existing && existing.uid && existing.uid !== profile.id) {
+      onToast(`هذا الميكروفون مشغول حالياً بواسطة ${existing.name}`);
+      setSelectedSeat(null);
+      return;
+    }
+    setSelectedSeat(null);
+    if (!isFirestoreRoom || !profile.id) return;
+    void unlockAudio();
+    const res = await requestMicSeatInFirestore({
+      roomId,
+      uid: profile.id,
+      accountId: profile.accountId,
+      name: profile.name,
+      avatar: profile.avatar,
+      vipTier: profile.vipTier,
+      frameUrl: activeFrame?.url || profile.frameUrl,
+      frameKind: toVisualKind(activeFrame?.kind) || profile.frameKind,
+      waveUrl: activeWave?.url || profile.waveUrl,
+      waveKind: toVisualKind(activeWave?.kind) || profile.waveKind,
+      seatNum: seat,
+    });
+    if (res.ok) {
+      onToast(`تم إرسال طلب الصعود للميكروفون (${seat}) إلى صاحب الغرفة والمشرفين`);
+    } else {
+      onToast(res.message || 'تعذر إرسال طلب المايك');
+    }
   };
 
   const handleTakeSeat = async (seat: number) => {
-    if (roomState.lockedSeats.includes(seat)) {
+    if (effectiveLockedSeats.includes(seat) && !isHostOrMod) {
       onToast('هذا الميكروفون مقفل حاليًا');
       setSelectedSeat(null);
       return;
@@ -655,7 +1332,19 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
       onToast(`أنت بالفعل على الميكروفون ${seat}`);
       return;
     }
+    // Guests not already seated must request approval from room owner or moderators
+    if (isFirestoreRoom && !isHostOrMod && mySeatNumber <= 0) {
+      await handleRequestMicSeat(seat);
+      return;
+    }
+
     setSelectedSeat(null);
+    void unlockAudio();
+    const myFrameUrl = activeFrame?.url || profile.frameUrl;
+    const myFrameKind = toVisualKind(activeFrame?.kind) || profile.frameKind;
+    const myWaveUrl = activeWave?.url || profile.waveUrl;
+    const myWaveKind = toVisualKind(activeWave?.kind) || profile.waveKind;
+
     if (isFirestoreRoom && profile.id) {
       const res = await takeRoomSeatInFirestore(roomId, {
         seatNum: seat,
@@ -668,6 +1357,10 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
         name: profile.name,
         avatar: profile.avatar,
         muted: myMuted,
+        frameUrl: myFrameUrl,
+        frameKind: myFrameKind,
+        waveUrl: myWaveUrl,
+        waveKind: myWaveKind,
         roomMeta: {
           title: roomState.roomName,
           country: profile.country,
@@ -686,6 +1379,10 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
         name: profile.name,
         avatar: profile.avatar,
         muted: myMuted,
+        frameUrl: myFrameUrl,
+        frameKind: myFrameKind,
+        waveUrl: myWaveUrl,
+        waveKind: myWaveKind,
       };
       onUpdateRoom({ seatOccupants: nextOcc });
     }
@@ -711,11 +1408,162 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
     onToast('تم النزول من الميكروفون');
   };
 
+  const handleTakedownUserFromMic = async (targetSeat: number, targetUid: string, targetName: string) => {
+    if (!isHostOrMod) {
+      onToast('هذه الصلاحية لصاحب الغرفة أو المشرفين فقط');
+      return;
+    }
+    setSelectedSeat(null);
+    if (isFirestoreRoom) {
+      const ok = await removeUserFromMicSeatInFirestore(roomId, targetUid, targetSeat);
+      if (!ok) {
+        onToast('تعذر تنزيل المستخدم من المايك');
+        return;
+      }
+      void sendRoomMessageInFirestore({
+        roomId,
+        senderUid: profile.id,
+        senderName: profile.name,
+        text: `تم تنزيل ${targetName} من الميكروفون إلى المشاهدة`,
+        type: 'system',
+      });
+    } else {
+      const nextOcc = { ...roomState.seatOccupants };
+      delete nextOcc[targetSeat];
+      onUpdateRoom({ seatOccupants: nextOcc });
+    }
+    onAddLog(`تنزيل ${targetName} من الميكروفون رقم ${targetSeat}`);
+    onToast(`تم تنزيل ${targetName} من المايك إلى المشاهدة`);
+  };
+
+  const handleKickUserFromRoom = async (target: {
+    uid: string;
+    name: string;
+    accountId?: string;
+    avatar?: string;
+  }) => {
+    if (!isHostOrMod) {
+      onToast('صلاحية الطرد لصاحب الغرفة أو المشرفين فقط');
+      return;
+    }
+    if (target.uid === roomHostId || target.uid === profile.id) {
+      onToast('لا يمكن طرد صاحب الغرفة');
+      return;
+    }
+    setSelectedSeat(null);
+    setMiniProfileUser(null);
+    if (isFirestoreRoom) {
+      const res = await kickAndBlacklistUserFromRoomInFirestore({
+        roomId,
+        targetUid: target.uid,
+        targetAccountId: target.accountId,
+        targetName: target.name,
+        targetAvatar: target.avatar,
+        bannedByUid: profile.id,
+        bannedByName: profile.name,
+        reason: 'طرد من الغرفة إلى القائمة السوداء',
+      });
+      if (!res.ok) {
+        onToast(res.message || 'تعذر طرد المستخدم من الغرفة');
+        return;
+      }
+      void sendRoomMessageInFirestore({
+        roomId,
+        senderUid: profile.id,
+        senderName: profile.name,
+        text: `تم طرد ${target.name} من الغرفة وإضافته إلى القائمة السوداء`,
+        type: 'system',
+      });
+    }
+    const matchedUser = users.find((u) => u.id === target.uid);
+    if (onBlockUser && matchedUser) {
+      onBlockUser(matchedUser);
+    }
+    onAddLog(`طرد ${target.name} وإضافته إلى القائمة السوداء`);
+    onToast(`تم طرد ${target.name} وإضافته إلى القائمة السوداء للغرفة`);
+  };
+
+  const handleToggleModerator = async (targetUid: string, targetName: string) => {
+    if (!isHost && !isOwnerEmail) {
+      onToast('تعيين المشرفين لصاحب الغرفة فقط');
+      return;
+    }
+    if (!isFirestoreRoom || !targetUid || targetUid === roomHostId) return;
+    const res = await toggleRoomModeratorInFirestore(roomId, targetUid, roomModerators);
+    if (res.ok) {
+      onToast(res.isNowMod ? `تم تعيين ${targetName} مشرفاً في الغرفة` : `تمت إزالة إشراف ${targetName}`);
+      void sendRoomMessageInFirestore({
+        roomId,
+        senderUid: profile.id,
+        senderName: profile.name,
+        text: res.isNowMod
+          ? `تم تعيين ${targetName} مشرفاً في الغرفة`
+          : `تمت إزالة صلاحية الإشراف عن ${targetName}`,
+        type: 'system',
+      });
+    } else {
+      onToast('تعذر تحديث صلاحية الإشراف');
+    }
+  };
+
+  const handleApproveMicRequest = async (req: RoomMicRequestDoc) => {
+    if (!isHostOrMod || !isFirestoreRoom) return;
+    // Find requested seat or first available unlocked seat
+    let targetSeat = req.seatNum;
+    if (effectiveSeats[targetSeat] && effectiveSeats[targetSeat].uid !== req.uid) {
+      const freeSeat = Array.from({ length: roomState.micLayout }, (_, i) => i + 1).find(
+        (s) => !effectiveSeats[s] && !effectiveLockedSeats.includes(s),
+      );
+      if (!freeSeat) {
+        onToast('جميع الميكروفونات مشغولة حالياً');
+        return;
+      }
+      targetSeat = freeSeat;
+    }
+    const res = await approveMicRequestInFirestore({
+      roomId,
+      request: req,
+      reviewerUid: profile.id,
+      reviewerName: profile.name,
+      targetSeatNum: targetSeat,
+    });
+    if (res.ok) {
+      onToast(`تم قبول ${req.name} على الميكروفون (${targetSeat})`);
+      void sendRoomMessageInFirestore({
+        roomId,
+        senderUid: profile.id,
+        senderName: profile.name,
+        text: `تمت الموافقة على صعود ${req.name} إلى الميكروفون (${targetSeat})`,
+        type: 'system',
+      });
+    } else {
+      onToast(res.message || 'تعذر قبول الطلب');
+    }
+  };
+
+  const handleRejectMicRequest = async (req: RoomMicRequestDoc) => {
+    if (!isHostOrMod || !isFirestoreRoom) return;
+    const ok = await rejectMicRequestInFirestore({
+      roomId,
+      requesterUid: req.uid,
+      reviewerUid: profile.id,
+      reviewerName: profile.name,
+    });
+    if (ok) {
+      onToast(`تم رفض طلب ${req.name}`);
+    }
+  };
+
   const handleToggleSeatLock = (seat: number) => {
-    const isLocked = roomState.lockedSeats.includes(seat);
+    if (!isHostOrMod) {
+      onToast('قفل وفتح الميكروفون لصاحب الغرفة أو المشرفين فقط');
+      setSelectedSeat(null);
+      return;
+    }
+    const isLocked = effectiveLockedSeats.includes(seat);
     const nextLocked = isLocked
-      ? roomState.lockedSeats.filter((s) => s !== seat)
-      : [...roomState.lockedSeats, seat];
+      ? effectiveLockedSeats.filter((s) => s !== seat)
+      : [...effectiveLockedSeats, seat];
     onUpdateRoom({ lockedSeats: nextLocked });
     onAddLog(isLocked ? `فتح قفل الميكروفون رقم ${seat}` : `قفل الميكروفون رقم ${seat}`);
     setSelectedSeat(null);
@@ -820,9 +1668,11 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
           }
 
           const draw = apiRes.draw;
-          const settlement = await settleLuckyDrawInFirestore(draw);
+          const settlement = await settleLuckyDrawInFirestore(draw, {
+            isOwnerInfinite: isInfiniteCoins,
+          });
           if (!settlement.ok) {
-            if (settlement.reason === 'insufficient') {
+            if (settlement.reason === 'insufficient' && !isInfiniteCoins) {
               abortComboForInsufficientCoins(settlement.balance);
               return;
             }
@@ -834,8 +1684,10 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
 
           // Release reserved cost and lock in authoritative confirmed balance
           pendingCostRef.current = Math.max(0, pendingCostRef.current - job.totalCoins);
-          confirmedCoinsRef.current = settlement.newBalance;
-          syncDisplayedCoins();
+          if (!isInfiniteCoins) {
+            confirmedCoinsRef.current = settlement.newBalance;
+            syncDisplayedCoins();
+          }
 
           if (draw.isWin) {
             triggerLightHaptic([25, 30, 35], { sound: roomState.giftSounds, isWin: true });
@@ -906,50 +1758,23 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
               roomId: roomId || 'room_default',
               unitPrice: job.unitPrice,
               recipients: job.recipients.map((r) => ({ uid: r.uid, name: r.name })),
+              optimisticDeducted: true,
             }),
           );
-          if (!ok) {
+          if (!ok && !isInfiniteCoins) {
             abortComboForInsufficientCoins(confirmedCoinsRef.current);
             return;
           }
           pendingCostRef.current = Math.max(0, pendingCostRef.current - job.totalCoins);
-          confirmedCoinsRef.current = Math.max(0, confirmedCoinsRef.current - job.totalCoins);
-          syncDisplayedCoins();
+          if (!isInfiniteCoins) {
+            confirmedCoinsRef.current = Math.max(0, confirmedCoinsRef.current - job.totalCoins);
+            syncDisplayedCoins();
+          }
 
           const videoUrl = job.gift.kind === 'video' ? job.gift.url : undefined;
           const svgaUrl = job.gift.kind === 'svga' ? job.gift.url : undefined;
           const imageUrl =
             job.gift.kind === 'image' ? job.gift.url : job.gift.previewUrl;
-
-          if (job.tapNumber === 1) {
-            setMessages((prev) => [
-              ...prev.slice(-80),
-              {
-                id: `g-${job.id}`,
-                sender: profile.name,
-                senderAvatar: profile.avatar,
-                kind: 'gift',
-                text: `أرسل ${job.gift.name}${job.qty > 1 ? ` ×${job.qty}` : ''} إلى ${job.recipientLabel} (-${job.totalCoins.toLocaleString('en-US')} كونز)`,
-                giftId: job.gift.id,
-                wealthLevel: profile.wealthLevel,
-              },
-            ]);
-            if (roomState.giftEffects) {
-              enqueueGiftPlayback({
-                key: `loc-${job.id}`,
-                id: job.gift.id,
-                name: job.gift.name,
-                senderName: profile.name,
-                senderAvatar: profile.avatar,
-                recipientName: job.recipientLabel,
-                quantity: job.qty,
-                videoUrl,
-                svgaUrl,
-                imageUrl,
-                audioUrl: job.gift.audioUrl,
-              });
-            }
-          }
 
           if (isFirestoreRoom && profile.id) {
             void broadcastRoomGiftEvent(roomId, {
@@ -993,7 +1818,6 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
     profile.name,
     profile.wealthLevel,
     roomId,
-    roomState.giftEffects,
     roomState.giftSounds,
     showWinBannerPop,
     syncDisplayedCoins,
@@ -1013,11 +1837,18 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
       origin?: { x: number; y: number },
       skipHaptic = false,
     ) => {
-      // Check optimistic balance immediately (zero negative balance, instant warning!)
-      const available = confirmedCoinsRef.current - pendingCostRef.current;
-      if (available < session.totalCoinsPerTap) {
-        abortComboForInsufficientCoins(available > 0 ? confirmedCoinsRef.current : undefined);
-        return;
+      // Check optimistic balance immediately (owners with infinite coins bypass balance limit)
+      if (!isInfiniteCoins) {
+        const available = confirmedCoinsRef.current - pendingCostRef.current;
+        if (available < session.totalCoinsPerTap) {
+          abortComboForInsufficientCoins(available > 0 ? confirmedCoinsRef.current : undefined);
+          return;
+        }
+      }
+
+      // Unlock mobile Safari audio synchronously inside the user tap gesture!
+      if (roomState.giftSounds && session.gift.kind !== 'lucky') {
+        unlockGiftAudioGesture(session.gift.audioUrl);
       }
 
       // 0ms haptic feedback + 0ms optimistic balance deduction + 0ms counter update
@@ -1025,8 +1856,10 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
         triggerLightHaptic(25, { sound: roomState.giftSounds });
       }
       comboAbortedRef.current = false;
-      pendingCostRef.current += session.totalCoinsPerTap;
-      syncDisplayedCoins();
+      if (!isInfiniteCoins) {
+        pendingCostRef.current += session.totalCoinsPerTap;
+        syncDisplayedCoins();
+      }
 
       const seq = ++comboSeqRef.current;
       const reqId = `lkycmb-${Date.now()}-${seq}-${Math.random().toString(36).slice(2, 7)}`;
@@ -1047,26 +1880,68 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
         tapTick: (prev?.tapTick ?? 0) + 1,
       }));
 
-      // 0ms overlapping flight animation from exact COMBO button position to selected real mic seats
-      if (roomState.giftEffects && session.gift.kind === 'lucky') {
-        pushLuckyFlight({
-          key: `cmb-fly-${reqId}`,
-          giftId: session.gift.id,
-          giftName: session.gift.name,
-          senderName: profile.name,
-          quantity: session.qty,
-          targetSeats: session.recipients.map((r) => r.seatNum),
-          isWin: false,
-          multiplier: 0,
-          prizeCoins: 0,
-          mode: 'fast_combo',
-          startX: origin?.x,
-          startY: origin?.y,
-          hideWinBanner: true,
-        });
+      // 0ms instant animation & chat feedback (never waits for Firestore round-trip!)
+      if (session.gift.kind === 'lucky') {
+        if (roomState.giftEffects) {
+          pushLuckyFlight({
+            key: `cmb-fly-${reqId}`,
+            giftId: session.gift.id,
+            giftName: session.gift.name,
+            senderName: profile.name,
+            quantity: session.qty,
+            targetSeats: session.recipients.map((r) => r.seatNum),
+            isWin: false,
+            multiplier: 0,
+            prizeCoins: 0,
+            mode: 'fast_combo',
+            startX: origin?.x,
+            startY: origin?.y,
+            hideWinBanner: true,
+          });
+        }
+      } else if (nextTapNumber === 1 || !activeGiftRef.current) {
+        const videoUrl = session.gift.kind === 'video' ? session.gift.url : undefined;
+        const svgaUrl = session.gift.kind === 'svga' ? session.gift.url : undefined;
+        const imageUrl =
+          session.gift.kind === 'image' ? session.gift.url : session.gift.previewUrl;
+
+        setMessages((prev) => [
+          ...prev.slice(-80),
+          {
+            id: `g-${reqId}`,
+            sender: profile.name,
+            senderAvatar: profile.avatar,
+            kind: 'gift',
+            text: `أرسل ${session.gift.name}${session.qty > 1 ? ` ×${session.qty}` : ''} إلى ${session.recipientLabel} (-${session.totalCoinsPerTap.toLocaleString('en-US')} كونز)`,
+            giftId: session.gift.id,
+            wealthLevel: profile.wealthLevel,
+          },
+        ]);
+
+        onToast(
+          session.qty > 1
+            ? `تم إرسال ${session.gift.name} ×${session.qty} (-${session.totalCoinsPerTap.toLocaleString('en-US')} كونز)`
+            : `تم إرسال ${session.gift.name} (-${session.totalCoinsPerTap.toLocaleString('en-US')} كونز)`,
+        );
+
+        if (roomState.giftEffects) {
+          enqueueGiftPlayback({
+            key: `loc-${reqId}`,
+            id: session.gift.id,
+            name: session.gift.name,
+            senderName: profile.name,
+            senderAvatar: profile.avatar,
+            recipientName: session.recipientLabel,
+            quantity: session.qty,
+            videoUrl,
+            svgaUrl,
+            imageUrl,
+            audioUrl: session.gift.audioUrl,
+          });
+        }
       }
 
-      // Push into non-blocking background queue (server draw + atomic Firestore settlement)
+      // Push into non-blocking background queue (Firestore transaction & room broadcast)
       comboQueueRef.current.push({
         id: reqId,
         gift: session.gift,
@@ -1081,8 +1956,12 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
     },
     [
       abortComboForInsufficientCoins,
+      enqueueGiftPlayback,
+      onToast,
       processComboQueue,
+      profile.avatar,
       profile.name,
+      profile.wealthLevel,
       pushLuckyFlight,
       roomState.giftEffects,
       roomState.giftSounds,
@@ -1177,6 +2056,9 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
   };
 
   const handlePreviewGiftInRoom = (gift: SelectableGift) => {
+    if (roomState.giftSounds) {
+      unlockGiftAudioGesture(gift.audioUrl);
+    }
     setShowGiftTray(false);
     enqueueGiftPlayback({
       key: `prev-${Date.now()}`,
@@ -1235,8 +2117,19 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
       ? 'grid-cols-5'
       : 'grid-cols-6';
 
+  const activeRoomBackground =
+    !roomState.roomBackground || roomState.roomBackground === LEGACY_PLAIN_ROOM_BG
+      ? APP_IMAGES.lionRoomBg
+      : roomState.roomBackground;
+  const hasCustomRoomBackground = Boolean(
+    activeRoomBackground && activeRoomBackground !== APP_IMAGES.lionRoomBg,
+  );
+  const hasActivePaidBg = Boolean(
+    roomState.roomBackgroundExpiresAt && roomState.roomBackgroundExpiresAt > bgNowTick,
+  );
+
   return (
-    <div className="relative min-h-screen w-full overflow-hidden flex flex-col bg-[#140729]">
+    <div className="relative isolate min-h-screen w-full overflow-hidden flex flex-col bg-[#120624]">
       <input
         ref={roomCoverInputRef}
         type="file"
@@ -1244,36 +2137,162 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
         className="hidden"
         onChange={handleRoomCoverFile}
       />
-      {/* Theater Stage Backdrop */}
-      <div className="fixed inset-0 -z-10 pointer-events-none">
+      <input
+        ref={paidRoomBgInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={handlePaidCustomRoomBgFile}
+      />
+      {/* Theater Stage Backdrop — uses roomBackground ONLY (completely separate from roomCover photo) */}
+      <div className="fixed inset-0 z-0 pointer-events-none bg-[#120624]">
         <RoyalImage
-          src={roomState.roomCover || APP_IMAGES.voiceRoomStage}
-          alt="مسرح الغرفة الصوتية البنفسجي"
+          key={activeRoomBackground}
+          src={activeRoomBackground}
+          alt="خلفية الغرفة الصوتية تحت المايكات"
           className="w-full h-full object-cover object-center"
         />
-        <div className="absolute inset-0 bg-gradient-to-b from-[#1A0836]/75 via-[#1C0838]/35 to-[#0D051C]/92" />
+        {/* Transparent across the entire mic stage so roomBackground shows vividly under every mic */}
+        <div
+          className={`absolute inset-0 bg-gradient-to-b ${
+            hasCustomRoomBackground
+              ? 'from-black/20 via-transparent to-black/50'
+              : 'from-[#140729]/25 via-transparent to-[#0D051C]/60'
+          }`}
+        />
       </div>
 
-      {/* Equipped Transparent Room Entry Effect */}
-      {showEntryBanner && activeEntry && (
-        <div className="fixed inset-x-0 top-16 z-40 pointer-events-none flex flex-col items-center justify-center gap-2 px-4">
-          <div className="w-48 h-48 sm:w-56 sm:h-56 flex items-center justify-center">
-            {activeEntry.kind === 'video' ? (
-              <AlphaVideoPlayer url={activeEntry.url} alt={activeEntry.name} className="w-full h-full" />
-            ) : activeEntry.kind === 'svga' ? (
-              <SvgaPlayer url={activeEntry.url} alt={activeEntry.name} className="w-full h-full" />
+      {/* Equipped Entry Banner: Avatar + Banner locked together (1.0s Right->Center, 2.6s Hold, 0.6s Left Exit) */}
+      {activeBannerDisplay && (
+        <div
+          key={activeBannerDisplay.key}
+          className="fixed inset-x-0 top-16 sm:top-20 z-[60] pointer-events-none flex justify-center px-2 overflow-hidden"
+        >
+          <div
+            dir="ltr"
+            className={
+              bannerMediaReady
+                ? 'animate-entry-banner-rtl relative inline-block select-none'
+                : 'relative inline-block select-none opacity-0 translate-x-[115vw]'
+            }
+          >
+            {activeBannerDisplay.banner.kind === 'svga' ? (
+              <div className="w-[310px] sm:w-[360px] h-[78px] sm:h-[88px]">
+                <SvgaPlayer
+                  url={activeBannerDisplay.banner.url}
+                  alt={activeBannerDisplay.banner.name}
+                  hideLoader
+                  onReady={() => setBannerMediaReady(true)}
+                  className="w-full h-full"
+                />
+              </div>
             ) : (
               <img
-                src={activeEntry.url}
-                alt={activeEntry.name}
+                src={activeBannerDisplay.banner.url}
+                alt={activeBannerDisplay.banner.name}
                 referrerPolicy="no-referrer"
-                className="w-full h-full object-contain drop-shadow-[0_0_24px_rgba(255,215,0,0.45)]"
+                onLoad={() => setBannerMediaReady(true)}
+                onError={() => setBannerMediaReady(true)}
+                className="block h-[78px] sm:h-[88px] w-auto max-w-[92vw] object-contain drop-shadow-[0_6px_22px_rgba(255,215,0,0.45)]"
               />
             )}
+
+            {/* User Profile Photo seated strictly inside the banner's circular medallion */}
+            <div
+              className="absolute z-10 rounded-full overflow-hidden border border-[#FFE066]/75 bg-gradient-to-br from-purple-700 to-indigo-950 flex items-center justify-center shadow-[0_0_10px_rgba(255,215,0,0.45)]"
+              style={{
+                left: '15.5%',
+                top: '50%',
+                height: '58%',
+                aspectRatio: '1 / 1',
+                transform: 'translate(-50%, -50%)',
+              }}
+            >
+              {profile.avatar ? (
+                <RoyalImage
+                  src={profile.avatar}
+                  alt={profile.name}
+                  className="w-full h-full object-cover object-top"
+                />
+              ) : (
+                <span className="text-xs sm:text-sm font-extrabold text-white">
+                  {(profile.name[0] || 'م').toUpperCase()}
+                </span>
+              )}
+            </div>
+
+            {/* User Name & Entry Message seated strictly inside the banner's ribbon bar */}
+            <div
+              dir="rtl"
+              className="absolute z-20 flex flex-col items-center justify-center text-center px-2 overflow-hidden"
+              style={{
+                left: '30%',
+                right: '10%',
+                top: '50%',
+                transform: 'translateY(-50%)',
+              }}
+            >
+              <p className="w-full text-xs sm:text-sm font-extrabold text-[#FFF7CC] truncate drop-shadow-[0_2px_6px_rgba(0,0,0,0.95)] leading-tight">
+                {profile.name}
+              </p>
+              <p className="w-full text-[10px] sm:text-[11px] font-bold text-amber-100/95 truncate drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)] leading-tight mt-0.5">
+                دخل إلى الغرفة الآن
+              </p>
+            </div>
           </div>
-          <span className="px-4 py-1 rounded-full bg-black/55 border border-[#FFD700]/55 text-xs font-extrabold text-[#FFE066] shadow-lg">
-            دخل {profile.name} إلى الغرفة
-          </span>
+        </div>
+      )}
+
+      {/* Equipped Play-Once Full-Stage Animated Room Entry (SVGA / Alpha MP4 Video) */}
+      {activeEntryDisplay && (
+        <div
+          key={activeEntryDisplay.key}
+          className="fixed inset-0 z-[52] pointer-events-none flex items-center justify-center overflow-hidden"
+        >
+          {activeEntryDisplay.entry.kind === 'video' ? (
+            <div className="w-screen h-screen animate-room-entry-stage">
+              <AlphaVideoPlayer
+                url={activeEntryDisplay.entry.url}
+                alt={activeEntryDisplay.entry.name}
+                loop={false}
+                muted={!roomState.giftSounds}
+                fullScreen
+                hideLoader
+                maxWidth={720}
+                onEnded={() => setActiveEntryDisplay(null)}
+                className="w-full h-full"
+              />
+            </div>
+          ) : activeEntryDisplay.entry.kind === 'svga' ? (
+            <div className="w-[94vw] max-w-[460px] h-[74vh] animate-room-entry-stage flex items-center justify-center">
+              <SvgaPlayer
+                url={activeEntryDisplay.entry.url}
+                alt={activeEntryDisplay.entry.name}
+                loops={1}
+                fullResolution
+                hideLoader
+                onFinished={() => setActiveEntryDisplay(null)}
+                className="w-full h-full"
+              />
+            </div>
+          ) : (
+            <div className="w-72 h-72 sm:w-80 sm:h-80 animate-room-entry-stage flex items-center justify-center">
+              <img
+                src={activeEntryDisplay.entry.url}
+                alt={activeEntryDisplay.entry.name}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-contain drop-shadow-[0_0_28px_rgba(255,215,0,0.55)]"
+              />
+            </div>
+          )}
+
+          {!activeBannerDisplay && (
+            <div className="fixed bottom-24 inset-x-0 flex justify-center px-4">
+              <span className="px-4 py-1.5 rounded-full bg-black/65 backdrop-blur-md border border-[#FFD700]/60 text-xs font-extrabold text-[#FFE066] shadow-[0_0_20px_rgba(255,215,0,0.35)]">
+                دخل {profile.name} إلى الغرفة
+              </span>
+            </div>
+          )}
         </div>
       )}
 
@@ -1287,10 +2306,12 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
             <div className="fixed inset-0 w-screen h-screen overflow-hidden">
               <AlphaVideoPlayer
                 url={activeGift.videoUrl}
+                companionAudioUrl={roomState.giftSounds ? activeGift.audioUrl : undefined}
                 alt={activeGift.name}
                 loop={false}
                 muted={!roomState.giftSounds}
                 fullScreen
+                hideLoader
                 maxWidth={720}
                 onEnded={finishActiveGift}
                 className="w-full h-full"
@@ -1302,6 +2323,7 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                 url={activeGift.svgaUrl}
                 alt={activeGift.name}
                 loops={1}
+                hideLoader
                 onFinished={finishActiveGift}
                 className="w-full h-full"
               />
@@ -1440,9 +2462,20 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
               {roomState.isLocked && <Lock className="w-3.5 h-3.5 text-[#FFD700] shrink-0" />}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <p className="text-[11px] text-purple-200/85 tabular-nums whitespace-nowrap">
-                {roomState.roomTag} · ID:{profile.accountId || '—'}
-              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  const copyVal = roomState.roomNumber || roomId;
+                  if (!copyVal || copyVal === '__default__') return;
+                  navigator.clipboard?.writeText(copyVal).catch(() => {});
+                  onToast(`تم نسخ آي دي الغرفة: ${copyVal}`);
+                }}
+                title="نسخ آي دي الغرفة"
+                className="inline-flex items-center gap-1 text-[11px] text-purple-100/90 hover:text-[#FFE066] bg-white/[0.08] hover:bg-white/[0.14] border border-white/15 px-2 py-0.5 rounded-full tabular-nums whitespace-nowrap cursor-pointer transition-colors"
+              >
+                <span>{roomState.roomTag} · ID:{roomState.roomNumber || '—'}</span>
+                <Copy className="w-3 h-3 text-[#FFE066] shrink-0" />
+              </button>
               <ClanLevelCard
                 level={Math.min(9, Math.max(1, Math.ceil((profile.wealthLevel || 1) / 10)))}
                 agencyName={profile.agencyName || 'وكالة لمتنا الرسمية'}
@@ -1454,10 +2487,15 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/40 border border-white/15 text-xs font-bold text-white tabular-nums">
-            <Trophy className="w-3.5 h-3.5 text-amber-300" />
-            <span>0</span>
-          </span>
+          <button
+            type="button"
+            onClick={() => setShowRoomViewersModal(true)}
+            aria-label="المتواجدون في الغرفة"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-black/45 hover:bg-black/65 border border-white/15 text-xs font-extrabold text-white tabular-nums cursor-pointer transition-colors"
+          >
+            <Eye className="w-3.5 h-3.5 text-[#FFE066]" />
+            <span>{realRoomViewers.length}</span>
+          </button>
           <button
             type="button"
             onClick={() => setShowShareSheet(true)}
@@ -1468,14 +2506,53 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
           </button>
           <button
             type="button"
-            onClick={onExit}
-            aria-label="مغادرة الغرفة"
-            className="w-9 h-9 rounded-full bg-black/45 hover:bg-rose-600/80 flex items-center justify-center text-white cursor-pointer"
+            onClick={() => setShowExitMenu(true)}
+            aria-label="خيارات المغادرة أو الحفظ"
+            className="w-9 h-9 rounded-full bg-black/45 hover:bg-purple-600/80 flex items-center justify-center text-white cursor-pointer"
           >
             <Power className="w-4 h-4" />
           </button>
         </div>
       </header>
+
+      {/* Room Support Trophy Bar & Live Mic Requests Queue */}
+      <div className="relative z-20 max-w-4xl w-full mx-auto px-4 pb-1 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          {isHostOrMod && pendingMicRequests.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowMicRequestsDrawer(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-gradient-to-l from-amber-500 to-orange-500 hover:brightness-110 border border-amber-200/70 shadow-[0_0_18px_rgba(245,158,11,0.45)] text-xs font-extrabold text-[#1A0C2B] cursor-pointer animate-pulse"
+            >
+              <Hand className="w-3.5 h-3.5 shrink-0" />
+              <span>طلبات المايك ({pendingMicRequests.length})</span>
+            </button>
+          )}
+          {!isHostOrMod && myMicRequest?.status === 'pending' && (
+            <button
+              type="button"
+              onClick={() => {
+                void cancelMicRequestInFirestore(roomId, profile.id);
+                onToast('تم إلغاء طلب الصعود للمايك');
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-700/85 border border-purple-300/50 text-[11px] font-bold text-white cursor-pointer"
+            >
+              <Hand className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span>بانتظار قبول مايك ({myMicRequest.seatNum})</span>
+              <X className="w-3 h-3 text-white/75" />
+            </button>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowRoomTrophyModal(true)}
+          aria-label="كأس دعم الغرفة وأعلى الداعمين"
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-gradient-to-l from-[#3D1766]/90 via-[#250E44]/90 to-[#1A0830]/90 hover:brightness-115 border border-[#FFD700]/55 shadow-[0_0_16px_rgba(255,215,0,0.22)] text-xs font-extrabold text-[#FFE885] tabular-nums cursor-pointer transition-all"
+        >
+          <Trophy className="w-3.5 h-3.5 text-[#FFD700] shrink-0" />
+          <span>{formatCompactScore(roomTotalSupportCoins)}</span>
+        </button>
+      </div>
 
       {/* Active PK Banner if Enabled */}
       {roomState.pkMode && (
@@ -1494,8 +2571,37 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
           {Array.from({ length: seatsCount }, (_, idx) => {
             const seatNum = idx + 1;
             const occ = effectiveSeats[seatNum];
-            const isLocked = roomState.lockedSeats.includes(seatNum);
+            const isLocked = effectiveLockedSeats.includes(seatNum);
             const isCompact = seatsCount >= 24;
+            const isMeOnSeat = Boolean(
+              occ && (occ.uid ? occ.uid === profile.id : occ.name === profile.name),
+            );
+            const matchedUser =
+              occ && !isMeOnSeat && occ.uid ? users.find((u) => u.id === occ.uid) : undefined;
+            const seatDisplayName = isMeOnSeat
+              ? profile.name
+              : matchedUser?.name || occ?.name || '';
+            const seatAvatarSrc = isMeOnSeat
+              ? profile.avatar
+              : matchedUser?.avatarSrc || occ?.avatar;
+            const seatUid = occ?.uid || (isMeOnSeat ? profile.id : matchedUser?.id || '');
+            const seatWeeklySupportCoins = seatUid ? weeklySupportByUid[seatUid] || 0 : 0;
+            const seatFrameUrl = isMeOnSeat
+              ? activeFrame?.url || profile.frameUrl || undefined
+              : matchedUser?.frameUrl || occ?.frameUrl;
+            const seatFrameKind = isMeOnSeat
+              ? toVisualKind(activeFrame?.kind) || profile.frameKind
+              : matchedUser?.frameKind || occ?.frameKind;
+            const seatWaveUrl = isMeOnSeat
+              ? activeWave?.url || profile.waveUrl || undefined
+              : matchedUser?.waveUrl || occ?.waveUrl;
+            const seatWaveKind = isMeOnSeat
+              ? activeWave?.kind || profile.waveKind || 'image'
+              : matchedUser?.waveKind || occ?.waveKind || 'image';
+            const isSpeakingNow = Boolean(
+              occ && !occ.muted && occ.uid && activeSpeakerIds.has(occ.uid),
+            );
+
             return (
               <button
                 key={seatNum}
@@ -1509,37 +2615,63 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                     isCompact ? 'w-11 h-11 sm:w-13 sm:h-13' : 'w-13 h-13 sm:w-16 sm:h-16'
                   } ${
                     occ
-                      ? 'ring-2 ring-[#FFD700] shadow-[0_0_16px_rgba(255,215,0,0.45)]'
+                      ? seatFrameUrl
+                        ? ''
+                        : isSpeakingNow
+                          ? 'ring-2 ring-emerald-400 shadow-[0_0_22px_rgba(52,211,153,0.75)]'
+                          : 'ring-2 ring-[#FFD700] shadow-[0_0_16px_rgba(255,215,0,0.45)]'
                       : isLocked
-                      ? 'bg-[#2B1554]/80 border border-rose-300/40 text-rose-200'
-                      : 'bg-[#2B1459]/75 hover:bg-[#3B1C78]/85 border border-purple-300/35 text-purple-200/85'
+                      ? 'bg-transparent border border-rose-300/75 text-rose-300'
+                      : 'bg-transparent border border-white/50 hover:border-[#FFD700]/80 text-white/90'
                   }`}
                 >
                   {occ ? (
                     <>
-                      {activeWave && (occ.name === profile.name || seatNum === 1) && (
-                        <div className="pointer-events-none absolute -inset-3.5 sm:-inset-4 z-0">
+                      {/* LiveKit real-time speaking pulse ring */}
+                      {isSpeakingNow && (
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute -inset-1.5 rounded-full border-2 border-emerald-400/85 animate-ping z-0"
+                        />
+                      )}
+                      {/* Equipped Animated Voice Wave pulsing smoothly around exact Mic Edge & Avatar */}
+                      {seatWaveUrl && (
+                        <div
+                          className={`pointer-events-none absolute -inset-[36%] z-0 transition-all duration-300 ${
+                            occ.muted
+                              ? 'opacity-45'
+                              : isSpeakingNow
+                                ? 'opacity-100 scale-110'
+                                : 'opacity-90'
+                          }`}
+                        >
                           <VoiceWaveRing
-                            url={activeWave.url}
-                            kind={activeWave.kind}
-                            alt={activeWave.name}
+                            url={seatWaveUrl}
+                            kind={seatWaveKind}
+                            alt={`موجة صوت ${seatDisplayName}`}
                             className="w-full h-full"
                           />
                         </div>
                       )}
+                      {/* Avatar + Live Animated Equipped Frame locked 1:1 to this exact Mic Seat */}
                       <AvatarCircle
-                        src={occ.avatar}
-                        alt={occ.name}
-                        sizeClass="w-full h-full relative z-10"
+                        src={seatAvatarSrc}
+                        alt={seatDisplayName}
+                        initials={(seatDisplayName[0] || 'م').toUpperCase()}
+                        frameUrl={seatFrameUrl}
+                        frameKind={seatFrameKind}
+                        animateFrame
+                        sizeClass="w-full h-full"
+                        className="relative z-10"
                         ringClass="border-0"
                       />
                       {occ.muted && (
-                        <span className="absolute -bottom-0.5 -left-0.5 z-20 w-4 h-4 rounded-full bg-rose-600 flex items-center justify-center text-white">
+                        <span className="absolute -bottom-0.5 -left-0.5 z-30 w-4 h-4 rounded-full bg-rose-600 flex items-center justify-center text-white shadow">
                           <MicOff className="w-2.5 h-2.5" />
                         </span>
                       )}
                       {occ.reaction && (
-                        <div className="absolute -top-2 left-1/2 -translate-x-1/2 z-20 animate-bounce">
+                        <div className="absolute -top-2 left-1/2 -translate-x-1/2 z-30 animate-bounce">
                           <ReactionVectorIcon kind={occ.reaction} className="w-7 h-7" />
                         </div>
                       )}
@@ -1550,9 +2682,51 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                     <MicSeatIcon variant={roomState.micAppearance} className="w-5 h-5 sm:w-6 sm:h-6" />
                   )}
                 </div>
-                <span className="text-[11px] font-semibold text-white/85 tabular-nums truncate max-w-[60px]">
-                  {occ ? occ.name : seatNum}
-                </span>
+                {occ ? (
+                  <div className="flex flex-col items-center justify-center max-w-[82px] leading-tight">
+                    <span className="text-[11px] font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] truncate max-w-[78px]">
+                      {seatDisplayName}
+                    </span>
+                    <div
+                      dir="ltr"
+                      title="دعم الأسبوع الحقيقي (يتجدد كل يوم جمعة)"
+                      className="inline-flex items-center justify-center gap-0.5 mt-0.5 leading-none"
+                    >
+                      <span
+                        className={`${
+                          isCompact ? 'text-[9.5px]' : 'text-[10.5px]'
+                        } font-bold text-white/95 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] tabular-nums`}
+                      >
+                        {formatHeartSupportScore(seatWeeklySupportCoins)}
+                      </span>
+                      <svg
+                        viewBox="0 0 24 24"
+                        aria-hidden="true"
+                        className={`${
+                          isCompact ? 'w-2.5 h-2.5' : 'w-3 h-3'
+                        } shrink-0 drop-shadow-[0_1px_4px_rgba(244,63,94,0.85)]`}
+                      >
+                        <defs>
+                          <linearGradient id={`seatHeartGrad-${seatNum}`} x1="0%" y1="0%" x2="100%" y2="100%">
+                            <stop offset="0%" stopColor="#FF758F" />
+                            <stop offset="55%" stopColor="#FF2E51" />
+                            <stop offset="100%" stopColor="#D90429" />
+                          </linearGradient>
+                        </defs>
+                        <path
+                          fill={`url(#seatHeartGrad-${seatNum})`}
+                          d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
+                        />
+                      </svg>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-center max-w-[82px]">
+                    <span className="text-[11px] font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] tabular-nums truncate">
+                      {seatNum}
+                    </span>
+                  </div>
+                )}
               </button>
             );
           })}
@@ -1608,12 +2782,18 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                 <button
                   type="button"
                   onClick={() => openSenderMiniProfile(msg.sender)}
-                  className="text-right rounded-2xl bg-black/50 hover:bg-black/65 backdrop-blur-md border border-white/12 px-3 py-2 text-xs sm:text-sm text-white flex items-start gap-2.5 max-w-[94%] shadow-md cursor-pointer transition-colors"
+                  className={`text-right text-xs sm:text-sm text-white flex items-start gap-2.5 max-w-[94%] cursor-pointer transition-colors ${
+                    msg.bubbleUrl
+                      ? 'py-1 px-1'
+                      : 'rounded-2xl bg-black/50 hover:bg-black/65 backdrop-blur-md border border-white/12 px-3 py-2 shadow-md'
+                  }`}
                 >
                   <AvatarCircle
                     src={msg.senderAvatar || APP_IMAGES.roomFriends}
                     alt={msg.sender}
-                    sizeClass="w-8 h-8 mt-0.5"
+                    frameUrl={msg.senderFrameUrl}
+                    frameKind={msg.senderFrameKind}
+                    sizeClass="w-8 h-8 mt-0.5 shrink-0"
                     ringClass={
                       msg.kind === 'join'
                         ? 'border border-purple-300/75'
@@ -1622,7 +2802,7 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                   />
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5 mb-0.5">
-                      <span className="font-extrabold text-[#FFE066]">{msg.sender}</span>
+                      <span className="font-extrabold text-[#FFE066] drop-shadow">{msg.sender}</span>
                       {msg.vipTier && (
                         <VipMiniBadge tier={msg.vipTier} className="scale-75 origin-right -ml-2" />
                       )}
@@ -1630,9 +2810,23 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                         <WealthMiniBadge level={msg.wealthLevel} className="scale-80 origin-right" />
                       )}
                     </div>
-                    <p className={`leading-snug ${msg.kind === 'join' ? 'text-purple-200/90 font-semibold' : 'text-white/95'}`}>
-                      {msg.text}
-                    </p>
+                    {msg.bubbleUrl ? (
+                      <div className="relative inline-block max-w-full min-w-[84px] px-5 py-2.5 mt-0.5">
+                        <img
+                          src={msg.bubbleUrl}
+                          alt="فقاعة دردشة"
+                          referrerPolicy="no-referrer"
+                          className="pointer-events-none absolute inset-0 w-full h-full object-fill select-none"
+                        />
+                        <p className="relative z-10 leading-snug text-white font-bold whitespace-pre-wrap break-words drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
+                          {msg.text}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className={`leading-snug whitespace-pre-wrap break-words ${msg.kind === 'join' ? 'text-purple-200/90 font-semibold' : 'text-white/95'}`}>
+                        {msg.text}
+                      </p>
+                    )}
                   </div>
                 </button>
               )}
@@ -1667,6 +2861,7 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
           <button
             type="button"
             onClick={() => {
+              void unlockAudio();
               const nextMuted = !myMuted;
               setMyMuted(nextMuted);
               if (isFirestoreRoom && mySeatNumber > 0) {
@@ -1706,63 +2901,325 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
             type="button"
             onClick={() => setShowToolsDrawer(true)}
             aria-label="إعدادات الغرفة"
-            className="w-11 h-11 rounded-full bg-black/45 hover:bg-black/65 border border-white/20 flex items-center justify-center text-white cursor-pointer shrink-0"
+            className="relative w-11 h-11 rounded-full bg-black/45 hover:bg-black/65 border border-white/20 flex items-center justify-center text-white cursor-pointer shrink-0"
           >
             <LayoutGrid className="w-5 h-5" />
+            {totalInRoomMessagesBadge > 0 && (
+              <span className="absolute -top-0.5 -left-0.5 min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-extrabold flex items-center justify-center tabular-nums shadow">
+                {totalInRoomMessagesBadge > 99 ? '99+' : totalInRoomMessagesBadge}
+              </span>
+            )}
           </button>
         </div>
       </div>
 
-      {/* Seat Action Sheet */}
-      {selectedSeat !== null && (
-        <div
-          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-end justify-center"
-          onClick={() => setSelectedSeat(null)}
-        >
+      {/* Seat Action Sheet (with Host/Mod Takedown, Kick->Blacklist, Moderator & Guest Mic Request) */}
+      {selectedSeat !== null && (() => {
+        const seatOcc = effectiveSeats[selectedSeat];
+        const seatLocked = effectiveLockedSeats.includes(selectedSeat);
+        const isMeOnSelected = mySeatNumber === selectedSeat;
+        const isOtherOnSelected = Boolean(seatOcc && seatOcc.uid && seatOcc.uid !== profile.id);
+        const otherMatchedUser = isOtherOnSelected
+          ? users.find((u) => u.id === seatOcc?.uid)
+          : undefined;
+        const otherDisplayName = otherMatchedUser?.name || seatOcc?.name || 'مستخدم';
+        const otherAvatarSrc = otherMatchedUser?.avatarSrc || seatOcc?.avatar || '';
+        const otherIsHost = Boolean(seatOcc?.uid && seatOcc.uid === roomHostId);
+        const otherIsMod = Boolean(seatOcc?.uid && roomModerators.includes(seatOcc.uid));
+        const hasPendingOnThisSeat =
+          myMicRequest?.status === 'pending' && myMicRequest.seatNum === selectedSeat;
+
+        return (
           <div
-            className="w-full max-w-md rounded-t-3xl bg-white text-slate-900 overflow-hidden shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-end justify-center"
+            onClick={() => setSelectedSeat(null)}
           >
-            <button
-              type="button"
-              onClick={() => void handleTakeSeat(selectedSeat)}
-              className="w-full py-4 text-base font-bold border-b border-slate-200 hover:bg-slate-50 cursor-pointer"
+            <div
+              className="w-full max-w-md rounded-t-3xl bg-white text-slate-900 overflow-hidden shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
             >
-              {mySeatNumber === selectedSeat
-                ? `أنت على الميكروفون (${selectedSeat})`
-                : `احصل على هذا الميكروفون (${selectedSeat})`}
-            </button>
-            {mySeatNumber === selectedSeat && (
+              {isOtherOnSelected && seatOcc?.uid ? (
+                <>
+                  {/* Occupied Seat Header */}
+                  <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <AvatarCircle
+                        src={otherAvatarSrc}
+                        alt={otherDisplayName}
+                        initials={(otherDisplayName[0] || 'م').toUpperCase()}
+                        sizeClass="w-10 h-10 shrink-0"
+                        ringClass="border border-purple-300"
+                      />
+                      <div className="min-w-0 text-right">
+                        <p className="text-sm font-extrabold text-slate-900 truncate">
+                          {otherDisplayName}
+                        </p>
+                        <p className="text-[11px] font-semibold text-slate-500">
+                          على الميكروفون ({selectedSeat})
+                          {otherIsHost ? ' · مالك الغرفة' : otherIsMod ? ' · مشرف الغرفة' : ''}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Open User Mini Profile */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedSeat(null);
+                      const target: SocialUser = otherMatchedUser ?? {
+                        id: seatOcc.uid || `u-${selectedSeat}`,
+                        accountId: seatOcc.accountId,
+                        name: otherDisplayName,
+                        initials: (otherDisplayName[0] || 'م').toUpperCase(),
+                        hue: 'from-purple-500 to-indigo-700',
+                        avatarSrc: otherAvatarSrc || undefined,
+                        gender: 'male',
+                        age: 22,
+                        country: 'DZ',
+                        bio: '',
+                        charmLevel: 1,
+                        wealthLevel: 1,
+                        isFollowing: false,
+                        isHost: otherIsHost,
+                      };
+                      setMiniProfileUser(target);
+                    }}
+                    className="w-full py-4 text-base font-bold border-b border-slate-200 hover:bg-slate-50 cursor-pointer"
+                  >
+                    عرض الملف الشخصي وإرسال هدية
+                  </button>
+
+                  {isHostOrMod && (
+                    <>
+                      {/* Takedown from Mic (تنزيل من المايك) */}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleTakedownUserFromMic(selectedSeat, seatOcc.uid!, otherDisplayName)
+                        }
+                        className="w-full py-4 text-base font-extrabold text-amber-600 border-b border-slate-200 hover:bg-amber-50 flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <ArrowDownCircle className="w-5 h-5" />
+                        <span>تنزيل من المايك</span>
+                      </button>
+
+                      {/* Lock / Unlock Mic */}
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSeatLock(selectedSeat)}
+                        className="w-full py-4 text-base font-bold border-b border-slate-200 hover:bg-slate-50 cursor-pointer"
+                      >
+                        {seatLocked ? 'فتح الميكروفون' : 'قفل الميكروفون'}
+                      </button>
+
+                      {/* Assign / Remove Room Moderator (Host only) */}
+                      {(isHost || isOwnerEmail) && !otherIsHost && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedSeat(null);
+                            void handleToggleModerator(seatOcc.uid!, otherDisplayName);
+                          }}
+                          className="w-full py-4 text-base font-bold text-purple-700 border-b border-slate-200 hover:bg-purple-50 flex items-center justify-center gap-2 cursor-pointer"
+                        >
+                          <Shield className="w-4 h-4" />
+                          <span>{otherIsMod ? 'إزالة صلاحية المشرف' : 'تعيين كمشرف في الغرفة'}</span>
+                        </button>
+                      )}
+
+                      {/* Kick from Room -> Blacklist (طرد من الغرفة) */}
+                      {!otherIsHost && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleKickUserFromRoom({
+                              uid: seatOcc.uid!,
+                              name: otherDisplayName,
+                              accountId: seatOcc.accountId,
+                              avatar: otherAvatarSrc || undefined,
+                            })
+                          }
+                          className="w-full py-4 text-base font-extrabold text-rose-600 border-b-4 border-slate-100 hover:bg-rose-50 flex items-center justify-center gap-2 cursor-pointer"
+                        >
+                          <Ban className="w-5 h-5" />
+                          <span>طرد من الغرفة (القائمة السوداء)</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </>
+              ) : isMeOnSelected ? (
+                <>
+                  <div className="w-full py-3.5 text-center text-sm font-bold text-slate-500 border-b border-slate-200">
+                    أنت على الميكروفون ({selectedSeat})
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleLeaveMySeat()}
+                    className="w-full py-4 text-base font-extrabold text-rose-600 border-b border-slate-200 hover:bg-rose-50 flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <LogOut className="w-4 h-4" />
+                    <span>النزول من الميكروفون</span>
+                  </button>
+                  {isHostOrMod && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleSeatLock(selectedSeat)}
+                      className="w-full py-4 text-base font-bold border-b-4 border-slate-100 hover:bg-slate-50 cursor-pointer"
+                    >
+                      {seatLocked ? 'فتح الميكروفون' : 'قفل الميكروفون'}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  {isHostOrMod ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleTakeSeat(selectedSeat)}
+                        className="w-full py-4 text-base font-bold border-b border-slate-200 hover:bg-slate-50 cursor-pointer"
+                      >
+                        احصل على هذا الميكروفون ({selectedSeat})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSeatLock(selectedSeat)}
+                        className="w-full py-4 text-base font-bold border-b border-slate-200 hover:bg-slate-50 cursor-pointer"
+                      >
+                        {seatLocked ? 'فتح الميكروفون' : 'قفل الميكروفون'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleTakeSeat(selectedSeat)}
+                        className="w-full py-4 text-base font-bold border-b-4 border-slate-100 hover:bg-slate-50 cursor-pointer"
+                      >
+                        انتقل إلى هنا
+                      </button>
+                    </>
+                  ) : seatLocked ? (
+                    <div className="w-full py-4 text-center text-base font-bold text-rose-500 border-b-4 border-slate-100">
+                      هذا الميكروفون مقفل حالياً
+                    </div>
+                  ) : mySeatNumber > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleTakeSeat(selectedSeat)}
+                      className="w-full py-4 text-base font-bold border-b-4 border-slate-100 hover:bg-slate-50 cursor-pointer"
+                    >
+                      انتقل إلى هذا الميكروفون ({selectedSeat})
+                    </button>
+                  ) : hasPendingOnThisSeat ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedSeat(null);
+                        void cancelMicRequestInFirestore(roomId, profile.id);
+                        onToast('تم إلغاء طلب الصعود للمايك');
+                      }}
+                      className="w-full py-4 text-base font-bold text-rose-600 border-b-4 border-slate-100 hover:bg-rose-50 cursor-pointer"
+                    >
+                      إلغاء طلب الصعود للميكروفون ({selectedSeat})
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleRequestMicSeat(selectedSeat)}
+                      className="w-full py-4 text-base font-extrabold text-purple-700 border-b-4 border-slate-100 hover:bg-purple-50 flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Hand className="w-5 h-5" />
+                      <span>طلب الصعود إلى هذا الميكروفون ({selectedSeat})</span>
+                    </button>
+                  )}
+                </>
+              )}
+
               <button
                 type="button"
-                onClick={() => void handleLeaveMySeat()}
-                className="w-full py-4 text-base font-bold text-rose-600 border-b border-slate-200 hover:bg-rose-50 flex items-center justify-center gap-2 cursor-pointer"
+                onClick={() => setSelectedSeat(null)}
+                className="w-full py-4 text-base font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
               >
-                <LogOut className="w-4 h-4" />
-                <span>النزول من الميكروفون</span>
+                إلغاء
               </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Host & Moderator Incoming Mic Requests Approval Drawer */}
+      {showMicRequestsDrawer && isHostOrMod && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-end justify-center"
+          onClick={() => setShowMicRequestsDrawer(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-t-3xl bg-[#1A0D30] border-t border-amber-400/35 p-5 shadow-2xl max-h-[70vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <Hand className="w-5 h-5 text-amber-300" />
+                <h3 className="text-base font-extrabold text-white">
+                  طلبات الصعود إلى المايك ({pendingMicRequests.length})
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMicRequestsDrawer(false)}
+                className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-white/80 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {pendingMicRequests.length === 0 ? (
+              <p className="py-10 text-center text-sm text-white/55">
+                لا توجد طلبات مايك معلقة حالياً
+              </p>
+            ) : (
+              <div className="space-y-2.5 overflow-y-auto royal-scroll pr-1">
+                {pendingMicRequests.map((req) => (
+                  <div
+                    key={req.uid}
+                    className="rounded-2xl bg-white/[0.06] border border-white/10 p-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <AvatarCircle
+                        src={req.avatar}
+                        alt={req.name}
+                        initials={(req.name[0] || 'م').toUpperCase()}
+                        sizeClass="w-11 h-11 shrink-0"
+                        ringClass="border border-amber-300/60"
+                      />
+                      <div className="min-w-0 text-right">
+                        <p className="text-sm font-extrabold text-white truncate">{req.name}</p>
+                        <p className="text-[11px] font-semibold text-amber-300">
+                          يطلب الميكروفون رقم ({req.seatNum})
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleApproveMicRequest(req)}
+                        className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-xs font-extrabold text-[#071B12] flex items-center gap-1 cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>قبول</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRejectMicRequest(req)}
+                        className="px-3 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-xs font-extrabold text-rose-200 cursor-pointer"
+                      >
+                        رفض
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
-            <button
-              type="button"
-              onClick={() => handleToggleSeatLock(selectedSeat)}
-              className="w-full py-4 text-base font-bold border-b border-slate-200 hover:bg-slate-50 cursor-pointer"
-            >
-              {roomState.lockedSeats.includes(selectedSeat) ? 'فتح الميكروفون' : 'قفل الميكروفون'}
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleTakeSeat(selectedSeat)}
-              className="w-full py-4 text-base font-bold border-b-4 border-slate-100 hover:bg-slate-50 cursor-pointer"
-            >
-              انتقل إلى هنا
-            </button>
-            <button
-              type="button"
-              onClick={() => setSelectedSeat(null)}
-              className="w-full py-4 text-base font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
-            >
-              إلغاء
-            </button>
           </div>
         </div>
       )}
@@ -1838,9 +3295,20 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                   label: 'خلفية الروم',
                   icon: <ImageIcon className="w-5 h-5 text-[#FFD700]" />,
                   active: showRoomBgSheet,
+                  badge: 0,
                   onClick: () => {
                     setShowToolsDrawer(false);
                     setShowRoomBgSheet(true);
+                  },
+                },
+                {
+                  label: 'الرسائل',
+                  icon: <MessageCircle className="w-5 h-5 text-sky-300" />,
+                  active: Boolean(inRoomMessagesView),
+                  badge: totalInRoomMessagesBadge,
+                  onClick: () => {
+                    setShowToolsDrawer(false);
+                    setInRoomMessagesView('list');
                   },
                 },
               ].map((tool) => (
@@ -1851,13 +3319,18 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                   className="flex flex-col items-center gap-2 p-2 rounded-2xl hover:bg-white/10 transition-colors cursor-pointer"
                 >
                   <div
-                    className={`w-12 h-12 rounded-2xl flex items-center justify-center border ${
+                    className={`relative w-12 h-12 rounded-2xl flex items-center justify-center border ${
                       tool.active
                         ? 'bg-purple-600 border-purple-300 text-white'
                         : 'bg-white/10 border-white/10 text-purple-100'
                     }`}
                   >
                     {tool.icon}
+                    {'badge' in tool && (tool.badge ?? 0) > 0 && (
+                      <span className="absolute -top-1.5 -left-1.5 min-w-[18px] h-4.5 px-1 rounded-full bg-rose-500 text-white text-[10px] font-extrabold flex items-center justify-center tabular-nums shadow">
+                        {(tool.badge ?? 0) > 99 ? '99+' : tool.badge}
+                      </span>
+                    )}
                   </div>
                   <span className="text-[11px] font-semibold text-white/90 text-center leading-tight">
                     {tool.label}
@@ -2133,7 +3606,7 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                   </span>
                 </div>
                 <span className="text-sm font-extrabold text-amber-300 tabular-nums shrink-0">
-                  {coins.toLocaleString('en-US')} كونز
+                  {isInfiniteCoins ? '∞ كونز' : `${coins.toLocaleString('en-US')} كونز`}
                 </span>
               </div>
 
@@ -2268,12 +3741,13 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
               {giftTrayTab === 'default' && (
                 <div className="grid grid-cols-4 gap-2.5">
                   {GIFTS_CATALOG.map((gift) => {
+                    const liveUnitPrice = pricingConfig?.defaultGifts?.[gift.id] ?? gift.price;
                     const isSelected = selectedGift?.id === gift.id;
                     const payload: SelectableGift = {
                       id: gift.id,
                       name: gift.name,
                       categoryLabel: 'الأساسية',
-                      unitPrice: gift.price,
+                      unitPrice: liveUnitPrice,
                       kind: 'vector',
                     };
                     return (
@@ -2292,7 +3766,7 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                           {gift.name}
                         </span>
                         <span className="text-[10px] font-bold text-amber-300 tabular-nums">
-                          {gift.price.toLocaleString('en-US')}
+                          {liveUnitPrice.toLocaleString('en-US')}
                         </span>
                       </button>
                     );
@@ -2482,7 +3956,10 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                         matchedSpec?.arabicLabel ||
                         item.folderName ||
                         item.name.replace(/\.[^/.]+$/, '');
-                      const unitPrice = matchedSpec?.defaultCoins || 35000;
+                      const unitPrice =
+                        (matchedSpec?.key && pricingConfig?.legendaryGifts?.[matchedSpec.key]) ||
+                        matchedSpec?.defaultCoins ||
+                        35000;
                       const payload: SelectableGift = {
                         id: item.fullPath,
                         name: label,
@@ -2492,31 +3969,51 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                         url: item.url,
                         previewUrl: item.previewUrl,
                         audioUrl: item.audioUrl,
+                        legendaryKey: matchedSpec?.key,
                       };
                       const isSelected = selectedGift?.id === payload.id;
+                      const forceCustomIcon = Boolean(
+                        matchedSpec?.key && ALWAYS_CUSTOM_LEGENDARY_KEYS.has(matchedSpec.key),
+                      );
+                      const useStaticPreview = Boolean(item.previewUrl) && !forceCustomIcon;
                       return (
                         <button
                           key={item.fullPath}
                           type="button"
-                          onClick={() => setSelectedGift(payload)}
+                          onClick={() => {
+                            setSelectedGift(payload);
+                            if (payload.kind === 'video' && payload.url) {
+                              preloadGiftMedia(payload.url, payload.audioUrl);
+                            }
+                          }}
                           className={`rounded-2xl p-2 flex flex-col items-center gap-1.5 cursor-pointer border transition-all ${
                             isSelected
                               ? 'bg-amber-500/20 border-[#FFD700] ring-1 ring-[#FFD700]/60 shadow-[0_0_16px_rgba(255,215,0,0.3)]'
                               : 'bg-white/[0.06] hover:bg-purple-600/25 border-[#FFD700]/25'
                           }`}
                         >
-                          {item.previewUrl ? (
-                            <img src={item.previewUrl} alt={label} referrerPolicy="no-referrer" className="w-13 h-13 object-contain rounded-xl" />
-                          ) : item.kind === 'image' ? (
-                            <img src={item.url} alt={label} referrerPolicy="no-referrer" className="w-13 h-13 object-contain rounded-xl" />
-                          ) : item.kind === 'video' ? (
-                            <GiftVideoThumbnail
-                              videoUrl={item.url}
+                          {useStaticPreview ? (
+                            <img
+                              src={item.previewUrl}
                               alt={label}
-                              className="w-13 h-13 object-contain rounded-xl"
+                              referrerPolicy="no-referrer"
+                              className="w-14 h-14 object-cover rounded-xl border border-[#FFD700]/30"
+                            />
+                          ) : matchedSpec?.key || item.kind === 'video' ? (
+                            <LegendaryGiftIcon
+                              giftKey={matchedSpec?.key}
+                              alt={label}
+                              className="w-14 h-14 rounded-xl"
+                            />
+                          ) : item.kind === 'image' ? (
+                            <img
+                              src={item.url}
+                              alt={label}
+                              referrerPolicy="no-referrer"
+                              className="w-14 h-14 object-cover rounded-xl border border-[#FFD700]/30"
                             />
                           ) : (
-                            <div className="w-13 h-13 flex items-center justify-center">
+                            <div className="w-14 h-14 flex items-center justify-center">
                               <SvgaPlayer url={item.url} alt={label} className="w-full h-full" />
                             </div>
                           )}
@@ -2565,7 +4062,10 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                     </div>
                   );
                 }
-                const defaultPrice = giftTrayTab === 'countries' ? 1000 : giftTrayTab === 'girls' || giftTrayTab === 'love' ? 1500 : 500;
+                const fallbackPrice = giftTrayTab === 'countries' ? 1000 : giftTrayTab === 'girls' || giftTrayTab === 'love' ? 1500 : 500;
+                const defaultPrice =
+                  (pricingConfig?.categoryDefaults as Record<string, number> | undefined)?.[giftTrayTab] ??
+                  fallbackPrice;
                 return (
                   <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
                     {items.map((item) => {
@@ -2585,19 +4085,29 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                         <button
                           key={item.fullPath}
                           type="button"
-                          onClick={() => setSelectedGift(payload)}
+                          onClick={() => {
+                            setSelectedGift(payload);
+                            if (payload.kind === 'video' && payload.url) {
+                              preloadGiftMedia(payload.url, payload.audioUrl);
+                            }
+                          }}
                           className={`rounded-2xl p-2 flex flex-col items-center gap-1.5 cursor-pointer border transition-all ${
                             isSelected
                               ? 'bg-amber-500/20 border-[#FFD700] ring-1 ring-[#FFD700]/60 shadow-[0_0_16px_rgba(255,215,0,0.3)]'
                               : 'bg-white/[0.06] border-white/10 hover:border-[#FFD700]/50'
                           }`}
                         >
-                          {item.previewUrl ? (
+                          {item.kind === 'video' ? (
+                            <GiftVideoThumbnail
+                              videoUrl={item.url}
+                              previewImageUrl={item.previewUrl}
+                              alt={label}
+                              className="w-13 h-13 object-contain rounded-xl"
+                            />
+                          ) : item.previewUrl ? (
                             <img src={item.previewUrl} alt={label} referrerPolicy="no-referrer" className="w-13 h-13 object-contain rounded-xl" />
                           ) : item.kind === 'image' ? (
                             <img src={item.url} alt={label} referrerPolicy="no-referrer" className="w-13 h-13 object-contain rounded-xl" />
-                          ) : item.kind === 'video' ? (
-                            <GiftVideoThumbnail videoUrl={item.url} alt={label} className="w-13 h-13 object-contain rounded-xl" />
                           ) : (
                             <div className="w-13 h-13 flex items-center justify-center">
                               <SvgaPlayer url={item.url} alt={label} className="w-full h-full" />
@@ -2626,6 +4136,20 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                       <div className="w-10 h-10 flex items-center justify-center shrink-0">
                         <LuckyGiftArtwork giftId={selectedGift.id} className="w-10 h-10" alt={selectedGift.name} />
                       </div>
+                    ) : selectedGift.legendaryKey &&
+                      (ALWAYS_CUSTOM_LEGENDARY_KEYS.has(selectedGift.legendaryKey) || !selectedGift.previewUrl) ? (
+                      <LegendaryGiftIcon
+                        giftKey={selectedGift.legendaryKey}
+                        alt={selectedGift.name}
+                        className="w-10 h-10 rounded-lg shrink-0"
+                      />
+                    ) : selectedGift.previewUrl ? (
+                      <img
+                        src={selectedGift.previewUrl}
+                        alt={selectedGift.name}
+                        referrerPolicy="no-referrer"
+                        className="w-10 h-10 object-cover rounded-lg bg-white/5 shrink-0"
+                      />
                     ) : selectedGift.kind === 'video' && selectedGift.url ? (
                       <GiftVideoThumbnail
                         videoUrl={selectedGift.url}
@@ -2633,8 +4157,6 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                         fallbackImageUrl={selectedGift.previewUrl}
                         className="w-10 h-10 object-contain rounded-lg bg-white/5 p-0.5 shrink-0"
                       />
-                    ) : selectedGift.previewUrl ? (
-                      <img src={selectedGift.previewUrl} alt={selectedGift.name} referrerPolicy="no-referrer" className="w-10 h-10 object-contain rounded-lg bg-white/5 p-0.5 shrink-0" />
                     ) : selectedGift.kind === 'image' && selectedGift.url ? (
                       <img src={selectedGift.url} alt={selectedGift.name} referrerPolicy="no-referrer" className="w-10 h-10 object-contain rounded-lg bg-white/5 p-0.5 shrink-0" />
                     ) : selectedGift.kind === 'svga' && selectedGift.url ? (
@@ -2656,7 +4178,7 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                         return (
                           <p
                             className={`text-[11px] font-bold tabular-nums ${
-                              coins < total ? 'text-rose-400' : 'text-amber-300'
+                              !isInfiniteCoins && coins < total ? 'text-rose-400' : 'text-amber-300'
                             }`}
                           >
                             {total.toLocaleString('en-US')} كونز
@@ -2717,7 +4239,7 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                         className={`h-9 px-4 rounded-full text-xs font-extrabold flex items-center gap-1.5 shrink-0 cursor-pointer transition-all disabled:opacity-45 disabled:cursor-not-allowed ${
                           sendingGift
                             ? 'bg-amber-600/60 text-white/80 cursor-wait'
-                            : coins < total
+                            : !isInfiniteCoins && coins < total
                               ? 'bg-rose-600/80 hover:bg-rose-600 text-white'
                               : 'bg-gradient-to-l from-[#F59E0B] via-[#D97706] to-[#B45309] border border-[#FEF08A]/70 text-white shadow-[0_0_16px_rgba(245,158,11,0.45)] hover:brightness-110'
                         }`}
@@ -2738,20 +4260,22 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
         </div>
       )}
 
-      {/* Room Background Sheet (assets/room_backgrounds from wisallive-ee1d3 Storage) */}
+      {/* Room Background Sheet (Lion Primary Default + Permanent Gallery + Paid 24h/3,000 & 7d/20,000 Custom Upload) */}
       {showRoomBgSheet && (
         <div
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end justify-center"
           onClick={() => setShowRoomBgSheet(false)}
         >
           <div
-            className="w-full max-w-lg max-h-[80vh] overflow-y-auto rounded-t-3xl bg-[#191130] border-t border-[#FFD700]/40 p-5 shadow-2xl"
+            className="w-full max-w-lg max-h-[84vh] overflow-y-auto rounded-t-3xl bg-[#191130] border-t border-[#FFD700]/40 p-5 shadow-2xl space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between mb-3">
+            <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-base font-extrabold text-white">خلفية الروم (assets/room_backgrounds)</h2>
-                <p className="text-[11px] text-purple-200/70">قراءة مباشرة من Storage في wisallive-ee1d3</p>
+                <h2 className="text-base font-extrabold text-white">خلفية الروم (خلف المايكات)</h2>
+                <p className="text-[11px] text-purple-200/75">
+                  تظهر خلف المايكات فقط وتبقى ثابتة ما لم تنزعها — مستقلة تماماً عن صورة الغرفة العلوية
+                </p>
               </div>
               <button
                 type="button"
@@ -2763,15 +4287,119 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
               </button>
             </div>
 
+            {/* Paid Custom Room Background Card (24h = 3,000 coins | 7 days = 20,000 coins) */}
+            <div className="rounded-2xl bg-gradient-to-l from-[#3D1D66]/85 via-[#29134A]/95 to-[#1E0F38] border border-[#FFD700]/50 p-4 space-y-3 shadow-[0_8px_24px_rgba(255,215,0,0.12)]">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <Crown className="w-4 h-4 text-[#FFE066]" />
+                    <h3 className="text-sm font-extrabold text-[#FFF7CC]">خلفية خاصة من جهازك (خلف المايكات)</h3>
+                  </div>
+                  <p className="text-[11px] text-purple-100/80 leading-relaxed">
+                    اختر المدة وارفع أي صورة من جهازك كخلفية خلف المايكات فقط. بعد انتهاء المدة تعود الغرفة تلقائياً إلى <strong className="text-[#FFE066]">خلفية الأسد</strong>.
+                  </p>
+                </div>
+                {isInfiniteCoins && (
+                  <span className="shrink-0 px-2.5 py-1 rounded-full bg-[#FFD700]/20 border border-[#FFD700]/60 text-[10px] font-black text-[#FFE066]">
+                    ∞ المالك
+                  </span>
+                )}
+              </div>
+
+              {/* 2 Paid Tiers: 24h (3,000 coins) & 1 Week (20,000 coins) */}
+              <div className="grid grid-cols-2 gap-2.5">
+                {(['24h', '7d'] as const).map((planId) => {
+                  const plan = PAID_ROOM_BG_PLANS[planId];
+                  const active = selectedPaidBgPlan === planId;
+                  return (
+                    <button
+                      key={plan.id}
+                      type="button"
+                      onClick={() => setSelectedPaidBgPlan(plan.id)}
+                      className={`rounded-2xl p-3 text-center border transition-all cursor-pointer ${
+                        active
+                          ? 'bg-[#FFD700]/18 border-[#FFD700] shadow-[0_0_16px_rgba(255,215,0,0.25)]'
+                          : 'bg-black/35 border-white/15 hover:border-white/35'
+                      }`}
+                    >
+                      <p className="text-xs font-extrabold text-white">{plan.shortLabel}</p>
+                      <p className="text-sm font-black text-[#FFE066] tabular-nums mt-0.5">
+                        {plan.costCoins.toLocaleString('en-US')} كوينز
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {hasActivePaidBg && roomState.roomBackgroundExpiresAt && (
+                <div className="flex items-center justify-between gap-2 rounded-xl bg-emerald-500/15 border border-emerald-400/35 px-3 py-2 text-[11px] font-bold text-emerald-200">
+                  <span className="flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-emerald-300" />
+                    <span>خلفيتك المدفوعة مفعّلة حالياً</span>
+                  </span>
+                  <span className="tabular-nums text-white">
+                    متبقي {formatRemainingBgTime(roomState.roomBackgroundExpiresAt, bgNowTick)}
+                  </span>
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={uploadingPaidBg}
+                onClick={() => {
+                  const plan = PAID_ROOM_BG_PLANS[selectedPaidBgPlan];
+                  if (!isInfiniteCoins && coins < plan.costCoins) {
+                    setShowLowBalanceModal(true);
+                    onToast(
+                      `رصيدك غير كافٍ — تحتاج إلى ${plan.costCoins.toLocaleString('en-US')} كوينز لخلفية ${plan.label}`,
+                    );
+                    return;
+                  }
+                  paidRoomBgInputRef.current?.click();
+                }}
+                className="w-full h-11 rounded-full bg-gradient-to-l from-[#F59E0B] via-[#D97706] to-[#B45309] border border-[#FEF08A]/70 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 shadow-[0_6px_18px_rgba(245,158,11,0.35)] hover:brightness-110 transition-all cursor-pointer disabled:opacity-60"
+              >
+                {uploadingPaidBg ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>جارٍ رفع وتفعيل الخلفية...</span>
+                  </>
+                ) : (
+                  <>
+                    <Upload className="w-4 h-4" />
+                    <span>
+                      تحميل خلفية من جهازك ({PAID_ROOM_BG_PLANS[selectedPaidBgPlan].costCoins.toLocaleString('en-US')} كوينز / {PAID_ROOM_BG_PLANS[selectedPaidBgPlan].label})
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {/* Restore Default Lion Background Button when a non-Lion background is active */}
+            {hasCustomRoomBackground && (
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdateRoom({ roomBackground: APP_IMAGES.lionRoomBg, roomBackgroundExpiresAt: 0 });
+                  setShowRoomBgSheet(false);
+                  onToast('تمت إزالة الخلفية والعودة إلى خلفية الأسد الافتراضية');
+                }}
+                className="w-full h-10 rounded-2xl bg-white/10 hover:bg-rose-500/20 border border-white/15 hover:border-rose-400/40 text-xs font-extrabold text-amber-200 flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <X className="w-4 h-4" />
+                <span>نزع الخلفية الحالية والعودة لخلفية الأسد الافتراضية</span>
+              </button>
+            )}
+
             {roomBgStatus === 'unauthorized' && (
-              <p className="text-xs text-amber-200 mb-3">
-                يلزم تسجيل الدخول لقراءة الخلفيات الفعلية من assets/room_backgrounds.
+              <p className="text-xs text-amber-200">
+                يلزم تسجيل الدخول لقراءة الخلفيات الإضافية من السحابة.
               </p>
             )}
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               {[
-                { name: 'المسرح البنفسجي', url: APP_IMAGES.voiceRoomStage, id: 'default-stage' },
+                { name: 'خلفية الأسد (الأساسية)', url: APP_IMAGES.lionRoomBg, id: 'default-lion' },
                 { name: 'غرفة الأصدقاء', url: APP_IMAGES.roomFriends, id: 'default-friends' },
                 { name: 'مجلس النسر', url: APP_IMAGES.eaglePurpleBg, id: 'default-eagle' },
                 ...roomBgItems.map((i) => ({ name: i.name, url: i.url, id: i.fullPath })),
@@ -2780,14 +4408,25 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                   key={bg.id}
                   type="button"
                   onClick={() => {
-                    onUpdateRoom({ roomCover: bg.url });
+                    onUpdateRoom({ roomBackground: bg.url, roomBackgroundExpiresAt: 0 });
                     setShowRoomBgSheet(false);
-                    onToast(`تم تغيير خلفية الروم إلى ${bg.name}`);
+                    onToast(`تم تثبيت خلفية الروم: ${bg.name}`);
                   }}
-                  className="overflow-hidden rounded-xl border border-white/15 hover:border-[#FFD700] text-right cursor-pointer"
+                  className={`overflow-hidden rounded-xl border text-right cursor-pointer transition-colors ${
+                    activeRoomBackground === bg.url
+                      ? 'border-[#FFD700] ring-1 ring-[#FFD700]/60'
+                      : 'border-white/15 hover:border-[#FFD700]'
+                  }`}
                 >
                   <div className="aspect-video bg-black/40">
-                    <img src={bg.url} alt={bg.name} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                    <img
+                      src={bg.url}
+                      alt={bg.name}
+                      referrerPolicy="no-referrer"
+                      className={`w-full h-full object-cover ${
+                        bg.id === 'default-lion' ? 'object-[50%_62%]' : 'object-center'
+                      }`}
+                    />
                   </div>
                   <p className="p-2 text-[11px] font-bold text-white truncate">{bg.name}</p>
                 </button>
@@ -2861,7 +4500,20 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
             className="w-full max-w-xs rounded-3xl bg-white text-slate-900 p-6 text-center shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-base font-extrabold mb-4">مشاركة مع</h3>
+            <h3 className="text-base font-extrabold mb-2">مشاركة الغرفة</h3>
+            {roomState.roomNumber && (
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(roomState.roomNumber!).catch(() => {});
+                  onToast(`تم نسخ آي دي الغرفة: ${roomState.roomNumber}`);
+                }}
+                className="mb-4 mx-auto inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-50 hover:bg-purple-100 border border-purple-200 text-xs font-extrabold text-purple-800 tabular-nums cursor-pointer"
+              >
+                <span>آي دي الغرفة: {roomState.roomNumber}</span>
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+            )}
             <div className="grid grid-cols-2 gap-4">
               <button
                 type="button"
@@ -2879,16 +4531,17 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard?.writeText(`لمتنا — غرفة ${roomState.roomName} ID:${profile.accountId || ''}`);
+                  const idVal = roomState.roomNumber || roomId;
+                  navigator.clipboard?.writeText(`لمتنا — غرفة ${roomState.roomName} · ID الغرفة: ${idVal}`).catch(() => {});
                   setShowShareSheet(false);
-                  onToast('تم نسخ رابط الغرفة');
+                  onToast('تم نسخ دعوة وآي دي الغرفة');
                 }}
                 className="flex flex-col items-center gap-2 p-3 rounded-2xl hover:bg-slate-100 cursor-pointer"
               >
                 <div className="w-12 h-12 rounded-full bg-slate-100 flex items-center justify-center text-slate-700">
                   <LayoutGrid className="w-6 h-6" />
                 </div>
-                <span className="text-sm font-bold">آخرون</span>
+                <span className="text-sm font-bold">نسخ الدعوة</span>
               </button>
             </div>
           </div>
@@ -2936,16 +4589,41 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                   onClick={() => roomCoverInputRef.current?.click()}
                   className="w-full py-4 flex items-center justify-between gap-4 hover:bg-white/[0.03] cursor-pointer"
                 >
-                  <span className="text-base font-semibold text-white">الصورة للغرفة</span>
+                  <div className="text-right">
+                    <span className="block text-base font-semibold text-white">صورة الغرفة (العلوية والرئيسية)</span>
+                    <span className="block text-[11px] text-white/55">الصورة العادية للغرفة — تظهر أعلى الروم وعلى بطاقة الشاشة الرئيسية فقط</span>
+                  </div>
                   <div className="flex items-center gap-2.5 text-white/60 text-sm">
                     <AvatarCircle
                       src={roomState.roomCover || APP_IMAGES.roomFriends}
                       alt={roomState.roomName}
-                      sizeClass="w-9 h-9"
-                      ringClass="border border-[#FFD700]/50"
+                      sizeClass="w-10 h-10"
+                      ringClass="border border-[#FFD700]/60"
                     />
-                    <span className="text-xs text-[#FDE68A]/85 hidden sm:inline">تغيير من المعرض</span>
+                    <span className="text-xs text-[#FDE68A]/85 hidden sm:inline">تغيير مجاني</span>
                     <Camera className="w-4 h-4 text-[#FFD700]" />
+                    <ChevronLeft className="w-4 h-4" />
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRoomSubPage(null);
+                    setShowRoomBgSheet(true);
+                  }}
+                  className="w-full py-4 flex items-center justify-between gap-4 hover:bg-white/[0.03] cursor-pointer"
+                >
+                  <div className="text-right">
+                    <span className="block text-base font-semibold text-white">خلفية الروم (خلف المايكات)</span>
+                    <span className="block text-[11px] text-white/55">خلفية الأسد أو خلفيات المايكات المستقلة — لا تغيّر صورة الغرفة</span>
+                  </div>
+                  <div className="flex items-center gap-2.5 text-white/60 text-sm">
+                    <RoyalImage
+                      src={activeRoomBackground}
+                      alt="خلفية المايكات"
+                      className="w-12 h-8 rounded-lg object-cover border border-[#FFD700]/45"
+                    />
+                    <ImageIcon className="w-4 h-4 text-purple-300" />
                     <ChevronLeft className="w-4 h-4" />
                   </div>
                 </button>
@@ -3049,24 +4727,43 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
 
             {roomSubPage === 'admins' && (
               <div className="space-y-3">
-                {roomState.admins.map((adm) => (
-                  <div key={adm.id} className="rounded-2xl bg-white/[0.05] p-4 flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <AvatarCircle alt={adm.name} initials={adm.initials} hue={adm.hue} sizeClass="w-12 h-12" />
-                      <div>
-                        <p className="font-bold text-white">{adm.name}</p>
-                        <p className="text-xs text-white/55 tabular-nums">ID:{adm.id} · {adm.role}</p>
+                {roomModerators.length === 0 ? (
+                  <p className="py-12 text-center text-sm text-white/55">
+                    لا يوجد مشرفون معينون حالياً. اضغط على أي مستخدم في الغرفة لتعيينه كمشرف.
+                  </p>
+                ) : (
+                  roomModerators.map((modUid) => {
+                    const modUser = users.find((u) => u.id === modUid);
+                    const modName = modUser?.name || 'مشرف الغرفة';
+                    return (
+                      <div key={modUid} className="rounded-2xl bg-white/[0.05] p-4 flex items-center justify-between">
+                        <div className="flex items-center gap-3">
+                          <AvatarCircle
+                            src={modUser?.avatarSrc}
+                            alt={modName}
+                            initials={(modName[0] || 'م').toUpperCase()}
+                            sizeClass="w-12 h-12"
+                          />
+                          <div>
+                            <p className="font-bold text-white">{modName}</p>
+                            <p className="text-xs text-white/55 tabular-nums">
+                              ID:{modUser?.accountId || modUid.slice(0, 8)} · مشرف الغرفة
+                            </p>
+                          </div>
+                        </div>
+                        {(isHost || isOwnerEmail) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleModerator(modUid, modName)}
+                            className="px-4 py-1.5 rounded-full bg-rose-600/85 hover:bg-rose-500 text-xs font-bold text-white cursor-pointer"
+                          >
+                            إزالة
+                          </button>
+                        )}
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => onToast(`تم تعديل صلاحيات ${adm.name}`)}
-                      className="px-4 py-1.5 rounded-full bg-purple-600 text-xs font-bold text-white cursor-pointer"
-                    >
-                      تحرير
-                    </button>
-                  </div>
-                ))}
+                    );
+                  })
+                )}
               </div>
             )}
 
@@ -3089,28 +4786,40 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
 
             {roomSubPage === 'banned' && (
               <div className="space-y-3">
-                {roomState.bannedUsers.length === 0 ? (
-                  <p className="py-12 text-center text-white/50">لا يوجد مستخدمون محظورون</p>
+                {roomBannedUsers.length === 0 ? (
+                  <p className="py-12 text-center text-white/50">لا يوجد مستخدمون في القائمة السوداء للغرفة</p>
                 ) : (
-                  roomState.bannedUsers.map((u) => (
-                    <div key={u.id} className="rounded-2xl bg-white/[0.05] p-4 flex items-center justify-between">
+                  roomBannedUsers.map((u) => (
+                    <div key={u.uid} className="rounded-2xl bg-white/[0.05] p-4 flex items-center justify-between">
                       <div className="flex items-center gap-3">
-                        <UserX className="w-5 h-5 text-rose-300" />
+                        <AvatarCircle
+                          src={u.avatar}
+                          alt={u.displayName}
+                          initials={(u.displayName[0] || 'م').toUpperCase()}
+                          sizeClass="w-11 h-11"
+                          ringClass="border border-rose-400/50"
+                        />
                         <div>
-                          <p className="font-bold text-white">{u.name}</p>
-                          <p className="text-xs text-white/50 tabular-nums">ID:{u.id}</p>
+                          <p className="font-bold text-white">{u.displayName}</p>
+                          <p className="text-xs text-white/50 tabular-nums">
+                            ID:{u.accountId || u.uid.slice(0, 8)} · {u.reason || 'محظور من الغرفة'}
+                          </p>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onUpdateRoom({ bannedUsers: roomState.bannedUsers.filter((b) => b.id !== u.id) });
-                          onToast(`تمت إزالة ${u.name} من المحظورين`);
-                        }}
-                        className="px-4 py-1.5 rounded-full bg-purple-600 text-xs font-bold text-white cursor-pointer"
-                      >
-                        إزالة
-                      </button>
+                      {isHostOrMod && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ok = await unbanUserFromRoomInFirestore(roomId, u.uid);
+                            if (ok) {
+                              onToast(`تمت إزالة ${u.displayName} من القائمة السوداء`);
+                            }
+                          }}
+                          className="px-4 py-1.5 rounded-full bg-purple-600 hover:bg-purple-500 text-xs font-bold text-white cursor-pointer"
+                        >
+                          إزالة الحظر
+                        </button>
+                      )}
                     </div>
                   ))
                 )}
@@ -3227,13 +4936,72 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
                   أرسل هديتك الآن
                 </button>
 
+                {/* Host / Moderator Room Moderation Actions */}
+                {isHostOrMod && latestUser.id !== profile.id && latestUser.id !== roomHostId && (() => {
+                  const targetSeatEntry = occupiedMicRecipients.find((r) => r.uid === latestUser.id);
+                  const targetIsMod = roomModerators.includes(latestUser.id);
+                  return (
+                    <div className="grid grid-cols-2 gap-2 mt-4">
+                      {targetSeatEntry && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMiniProfileUser(null);
+                            void handleTakedownUserFromMic(
+                              targetSeatEntry.seatNum,
+                              latestUser.id,
+                              latestUser.name,
+                            );
+                          }}
+                          className="h-10 rounded-2xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-200 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <ArrowDownCircle className="w-4 h-4" />
+                          <span>تنزيل من المايك</span>
+                        </button>
+                      )}
+                      {(isHost || isOwnerEmail) && (
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleModerator(latestUser.id, latestUser.name)}
+                          className="h-10 rounded-2xl bg-purple-500/20 hover:bg-purple-500/30 border border-purple-300/40 text-purple-100 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <Shield className="w-4 h-4" />
+                          <span>{targetIsMod ? 'إزالة الإشراف' : 'تعيين مشرف'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleKickUserFromRoom({
+                            uid: latestUser.id,
+                            name: latestUser.name,
+                            accountId: latestUser.accountId,
+                            avatar: latestUser.avatarSrc,
+                          })
+                        }
+                        className={`h-10 rounded-2xl bg-rose-600/25 hover:bg-rose-600/40 border border-rose-400/50 text-rose-200 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer ${
+                          !targetSeatEntry && !(isHost || isOwnerEmail) ? 'col-span-2' : ''
+                        }`}
+                      >
+                        <Ban className="w-4 h-4" />
+                        <span>طرد (القائمة السوداء)</span>
+                      </button>
+                    </div>
+                  );
+                })()}
+
                 {/* Bottom 3 Action Icons */}
                 <div className="grid grid-cols-3 gap-3 mt-5 pt-4 border-t border-white/10">
                   <button
                     type="button"
                     onClick={() => {
                       setMiniProfileUser(null);
-                      onOpenChat?.(latestUser);
+                      if (onSendDirectMessage && profile.id && latestUser.id) {
+                        const threadId = buildDmThreadId(profile.id, latestUser.id);
+                        setInRoomMessagesView({ type: 'chat', threadId, peerDraft: latestUser });
+                      } else {
+                        onOpenChat?.(latestUser);
+                      }
                     }}
                     className="flex flex-col items-center gap-1.5 text-white/90 hover:text-sky-300 cursor-pointer"
                   >
@@ -3273,6 +5041,396 @@ export const VoiceRoomScreen: React.FC<VoiceRoomProps> = ({
           </div>
         );
       })()}
+
+      {/* Top 3-Circle Purple Exit / Minimize (Save) / Report Menu matching IMG_2171_044e78bc.png */}
+      {showExitMenu && (
+        <div
+          className="fixed inset-0 z-50 bg-black/72 backdrop-blur-[3px] flex flex-col items-center pt-14 sm:pt-20 px-6"
+          onClick={() => setShowExitMenu(false)}
+        >
+          <div
+            className="w-full max-w-sm flex items-start justify-around gap-4"
+            onClick={(e) => e.stopPropagation()}
+            dir="ltr"
+          >
+            {/* Left Circle: Minimize / Save */}
+            <button
+              type="button"
+              onClick={() => {
+                setShowExitMenu(false);
+                if (onMinimize) {
+                  onMinimize();
+                } else {
+                  onExit();
+                }
+              }}
+              aria-label="حفظ وتصغير الغرفة"
+              className="flex flex-col items-center gap-2.5 group cursor-pointer active:scale-95 transition-transform"
+            >
+              <span className="w-20 h-20 rounded-full bg-gradient-to-b from-[#9333EA] to-[#7C3AED] shadow-[0_10px_28px_rgba(124,58,237,0.55)] border border-white/20 flex items-center justify-center text-white group-hover:brightness-110">
+                <Shrink className="w-9 h-9 stroke-[2.4]" />
+              </span>
+              <span className="text-xs font-extrabold text-white/95 drop-shadow">حفظ</span>
+            </button>
+
+            {/* Center Circle: Leave Room */}
+            <button
+              type="button"
+              onClick={() => {
+                setShowExitMenu(false);
+                void disconnectVoice();
+                onExit();
+              }}
+              aria-label="مغادرة الغرفة"
+              className="flex flex-col items-center gap-2.5 group cursor-pointer active:scale-95 transition-transform"
+            >
+              <span className="w-20 h-20 rounded-full bg-gradient-to-b from-[#9333EA] to-[#7C3AED] shadow-[0_10px_28px_rgba(124,58,237,0.55)] border border-white/20 flex items-center justify-center text-white group-hover:from-rose-600 group-hover:to-rose-700 transition-colors">
+                <Power className="w-9 h-9 stroke-[2.4]" />
+              </span>
+              <span className="text-xs font-extrabold text-white/95 drop-shadow">مغادرة</span>
+            </button>
+
+            {/* Right Circle: Report Room */}
+            <button
+              type="button"
+              onClick={() => {
+                setShowExitMenu(false);
+                setShowReportModal(true);
+              }}
+              aria-label="الإبلاغ عن الغرفة"
+              className="flex flex-col items-center gap-2.5 group cursor-pointer active:scale-95 transition-transform"
+            >
+              <span className="w-20 h-20 rounded-full bg-gradient-to-b from-[#9333EA] to-[#7C3AED] shadow-[0_10px_28px_rgba(124,58,237,0.55)] border border-white/20 flex items-center justify-center text-white group-hover:brightness-110">
+                <AlertTriangle className="w-9 h-9 stroke-[2.3]" />
+              </span>
+              <span className="text-xs font-extrabold text-white/95 drop-shadow">إبلاغ</span>
+            </button>
+          </div>
+          <p className="mt-8 text-xs font-semibold text-white/60">اضغط في أي مكان للإغلاق</p>
+        </div>
+      )}
+
+      {/* Room Report Modal (Real Firestore /reports write) */}
+      {showReportModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !reportSubmitting && setShowReportModal(false)}
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (reportSubmitting) return;
+              setReportSubmitting(true);
+              try {
+                await submitUserReport({
+                  reporterUid: profile.id,
+                  reporterName: profile.name,
+                  targetType: 'room',
+                  targetId: roomId,
+                  targetName: roomState.roomName,
+                  reason: reportReason,
+                  details: reportDetails.trim() || undefined,
+                });
+                onToast('تم إرسال البلاغ للإدارة بنجاح.');
+                setReportDetails('');
+                setShowReportModal(false);
+              } catch {
+                onToast('تعذر إرسال البلاغ — تحقق من الاتصال.');
+              } finally {
+                setReportSubmitting(false);
+              }
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-3xl bg-[#1A0926] border border-purple-400/40 p-6 shadow-2xl space-y-4 text-right"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-extrabold text-white flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-300" />
+                <span>الإبلاغ عن الغرفة</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowReportModal(false)}
+                className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-white cursor-pointer"
+                aria-label="إغلاق"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-bold text-white/75">سبب البلاغ</span>
+              <select
+                value={reportReason}
+                onChange={(e) => setReportReason(e.target.value)}
+                className="w-full h-11 rounded-xl bg-black/45 border border-white/15 px-3 text-sm text-white focus:outline-none focus:border-purple-400"
+              >
+                <option value="محتوى غير لائق داخل الغرفة" className="bg-[#1A0926]">محتوى غير لائق داخل الغرفة</option>
+                <option value="إزعاج أو سب وقذف" className="bg-[#1A0926]">إزعاج أو سب وقذف</option>
+                <option value="احتيال أو تلاعب بالشحن" className="bg-[#1A0926]">احتيال أو تلاعب بالشحن</option>
+                <option value="انتحال شخصية" className="bg-[#1A0926]">انتحال شخصية</option>
+              </select>
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-bold text-white/75">تفاصيل إضافية (اختياري)</span>
+              <textarea
+                rows={3}
+                maxLength={500}
+                value={reportDetails}
+                onChange={(e) => setReportDetails(e.target.value)}
+                placeholder="اكتب ملاحظتك لمراجعة الإدارة..."
+                className="w-full rounded-xl bg-black/45 border border-white/15 p-3 text-xs text-white focus:outline-none focus:border-purple-400"
+              />
+            </label>
+
+            <button
+              type="submit"
+              disabled={reportSubmitting}
+              className="w-full h-11 rounded-2xl bg-gradient-to-r from-[#7C3AED] to-[#A855F7] text-white text-sm font-extrabold cursor-pointer disabled:opacity-50"
+            >
+              {reportSubmitting ? 'جارٍ الإرسال...' : 'إرسال البلاغ للإدارة'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* In-Room Messages & Direct Chat Overlay (Reply without ever leaving the Voice Room!) */}
+      {inRoomMessagesView && (
+        <div
+          className="fixed inset-0 z-[65] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center"
+          onClick={() => setInRoomMessagesView(null)}
+        >
+          {inRoomMessagesView === 'list' && (
+            <div
+              className="w-full max-w-lg h-[82vh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-[#140A1E] border-t sm:border border-[#FFD700]/35 shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-2">
+                  <MessageCircle className="w-5 h-5 text-sky-300" />
+                  <h2 className="text-base font-extrabold text-white">الرسائل</h2>
+                  <span className="text-[11px] text-purple-200/70">داخل الغرفة</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInRoomMessagesView(null)}
+                  aria-label="إغلاق الرسائل"
+                  className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/15 flex items-center justify-center text-white cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto royal-scroll p-4 space-y-4">
+                {/* System & Team Shortcuts */}
+                <div className="grid grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setInRoomMessagesView({ type: 'system', kind: 'system' })}
+                    className="h-14 rounded-2xl bg-[#1F1230] hover:bg-[#2A1840] border border-[#FFD700]/25 px-3.5 flex items-center justify-between cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-[#FFF3B0] shrink-0">
+                        <Bell className="w-4 h-4" />
+                      </div>
+                      <span className="text-xs font-bold text-white truncate">رسالة النظام</span>
+                    </div>
+                    {unreadNotificationsCount > 0 && (
+                      <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-rose-500 text-white text-[10px] font-extrabold flex items-center justify-center tabular-nums">
+                        {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setInRoomMessagesView({ type: 'system', kind: 'team' })}
+                    className="h-14 rounded-2xl bg-[#1F1230] hover:bg-[#2A1840] border border-[#FFD700]/25 px-3.5 flex items-center gap-2.5 cursor-pointer"
+                  >
+                    <div className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-[#FFF3B0] shrink-0">
+                      <Volume2 className="w-4 h-4" />
+                    </div>
+                    <span className="text-xs font-bold text-white truncate">رسالة الفريق</span>
+                  </button>
+                </div>
+
+                {/* Private DM Threads */}
+                <div className="rounded-2xl bg-white/[0.04] border border-white/10 divide-y divide-white/[0.07] overflow-hidden">
+                  {dmThreads.length === 0 ? (
+                    <div className="py-12 px-4 text-center text-xs text-white/55">
+                      لا توجد محادثات خاصة بعد
+                    </div>
+                  ) : (
+                    dmThreads.map((thr) => (
+                      <button
+                        key={thr.id}
+                        type="button"
+                        onClick={() => setInRoomMessagesView({ type: 'chat', threadId: thr.id })}
+                        className="w-full px-3.5 py-3.5 flex items-center justify-between gap-3 hover:bg-white/[0.05] transition-colors text-right cursor-pointer"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <AvatarCircle
+                            src={thr.avatarSrc}
+                            alt={thr.name}
+                            initials={thr.initials}
+                            hue={thr.hue}
+                            frameUrl={thr.peerFrameUrl}
+                            frameKind={thr.peerFrameKind}
+                            sizeClass="w-11 h-11"
+                            ringClass="border border-[#FFD700]/40"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 mb-0.5">
+                              <span className="text-sm font-bold text-white truncate">{thr.name}</span>
+                              {(thr.vipTier ?? 0) > 0 && (
+                                <VipMiniBadge tier={thr.vipTier!} className="scale-90 origin-right" />
+                              )}
+                            </div>
+                            <p className="text-xs text-white/65 truncate">{thr.preview}</p>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col items-end gap-1 shrink-0">
+                          <span className="text-[10px] text-white/50 tabular-nums whitespace-nowrap">
+                            {thr.time}
+                          </span>
+                          {thr.unread > 0 && (
+                            <span className="min-w-[18px] h-4.5 px-1.5 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                              {thr.unread}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {typeof inRoomMessagesView === 'object' && inRoomMessagesView.type === 'system' && (
+            <div
+              className="w-full max-w-lg h-[86vh] rounded-t-3xl sm:rounded-3xl overflow-y-auto bg-[#070B18] border-t sm:border border-white/15 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <SystemChatScreen
+                kind={inRoomMessagesView.kind}
+                notifications={notifications}
+                onOpenUser={(uid) => {
+                  const found = users.find((u) => u.id === uid);
+                  if (found) {
+                    setInRoomMessagesView(null);
+                    onOpenUserProfile?.(found);
+                  }
+                }}
+                onMarkRead={(notifId) => onMarkNotificationRead?.(notifId)}
+                onBack={() => setInRoomMessagesView('list')}
+              />
+            </div>
+          )}
+
+          {typeof inRoomMessagesView === 'object' && inRoomMessagesView.type === 'chat' && (() => {
+            const existingThr = dmThreads.find((t) => t.id === inRoomMessagesView.threadId);
+            const peerDraft = inRoomMessagesView.peerDraft;
+            const thr: ChatThread | null =
+              existingThr ||
+              (peerDraft
+                ? {
+                    id: inRoomMessagesView.threadId,
+                    peerUid: peerDraft.id,
+                    peerFrameUrl: peerDraft.frameUrl,
+                    peerFrameKind: peerDraft.frameKind,
+                    name: peerDraft.name,
+                    time: '',
+                    preview: 'ابدأ المحادثة الآن',
+                    unread: 0,
+                    vipTier: peerDraft.vipTier,
+                    initials: peerDraft.initials,
+                    hue: peerDraft.hue,
+                    avatarSrc: peerDraft.avatarSrc,
+                    messages: [],
+                  }
+                : null);
+
+            if (!thr) return null;
+
+            const formattedMessages: ChatThread['messages'] = inRoomDmMessages.map((m) => {
+              const dt = m.createdAt?.toDate?.();
+              const time = dt
+                ? `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`
+                : 'الآن';
+              return {
+                id: m.id,
+                fromMe: m.senderUid === profile.id,
+                text: m.text || '',
+                time,
+                type: m.type || 'text',
+                imageUrl: m.imageUrl,
+                audioUrl: m.audioUrl,
+                audioDurationSec: m.audioDurationSec,
+              };
+            });
+
+            return (
+              <div
+                className="relative w-full max-w-lg h-[88vh] rounded-t-3xl sm:rounded-3xl overflow-hidden bg-[#070B18] border-t sm:border border-white/15 shadow-2xl flex flex-col"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  onClick={() => setInRoomMessagesView(null)}
+                  aria-label="العودة إلى الغرفة"
+                  className="absolute top-3 left-3 z-30 w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+                <div className="flex-1 overflow-y-auto">
+                  <DirectChatScreen
+                    thread={thr}
+                    messagesOverride={formattedMessages}
+                    onSend={(text) => void onSendDirectMessage?.(thr, text)}
+                    onSendImage={
+                      onSendDirectImage ? (file) => onSendDirectImage(thr, file) : undefined
+                    }
+                    onSendVoice={
+                      onSendDirectVoice
+                        ? (blob, mime, dur) => onSendDirectVoice(thr, blob, mime, dur)
+                        : undefined
+                    }
+                    onOpenProfile={(peerUid) => {
+                      const found = users.find((u) => u.id === peerUid);
+                      if (found) {
+                        setInRoomMessagesView(null);
+                        onOpenUserProfile?.(found);
+                      }
+                    }}
+                    onBack={() => setInRoomMessagesView('list')}
+                  />
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+      )}
+
+      {/* Room Support Trophy Ranking Modal (Top 20 Wealth & Charm — Daily / Weekly / Monthly) */}
+      <RoomTrophyRankingModal
+        open={showRoomTrophyModal}
+        onClose={() => setShowRoomTrophyModal(false)}
+        roomCredits={roomGiftCredits}
+        users={users}
+        currentProfile={profile}
+        onSelectUser={onOpenUserProfile}
+      />
+
+      {/* Real Room Viewers Eye Modal (Live seated + listening audience from Firestore) */}
+      <RoomViewersListModal
+        open={showRoomViewersModal}
+        onClose={() => setShowRoomViewersModal(false)}
+        viewers={realRoomViewers}
+        onSelectUser={onOpenUserProfile}
+      />
     </div>
   );
 };

@@ -31,6 +31,7 @@ interface VipCenterScreenProps {
   profileAvatar: string;
   profileId: string;
   coins: number;
+  isInfiniteCoins?: boolean;
   vipSystem: VipSystemState;
   onConvertCoins: (coinsToSpend: number, requestId: string) => void;
   onUpgradeTier: (targetLevel: VipLevelNumber, requestId: string) => void;
@@ -49,6 +50,7 @@ export const VipCenterScreen: React.FC<VipCenterScreenProps> = ({
   profileName,
   profileId,
   coins,
+  isInfiniteCoins = false,
   vipSystem,
   onConvertCoins,
   onUpgradeTier,
@@ -118,7 +120,7 @@ export const VipCenterScreen: React.FC<VipCenterScreenProps> = ({
                 <p className="text-[10px] text-white/60 font-semibold">رصيد الكوينز</p>
                 <p className="text-base sm:text-lg font-extrabold text-white tabular-nums flex items-center justify-center gap-1">
                   <GoldCoin3D className="w-4 h-4" />
-                  <span>{coins.toLocaleString('en-US')}</span>
+                  <span>{isInfiniteCoins ? '∞' : coins.toLocaleString('en-US')}</span>
                 </p>
               </div>
             </div>
@@ -256,6 +258,20 @@ export const VipCenterScreen: React.FC<VipCenterScreenProps> = ({
                   </p>
                 </div>
               </div>
+
+              {selectedRule.level >= 7 && (
+                <div className="rounded-2xl bg-gradient-to-l from-purple-700/35 via-fuchsia-600/25 to-amber-500/20 border border-[#FFD700]/45 px-4 py-3 flex items-center gap-2.5">
+                  <Sparkles className="w-5 h-5 text-[#FFE066] shrink-0" />
+                  <div className="text-right">
+                    <p className="text-xs sm:text-sm font-extrabold text-[#FFF3B0]">
+                      صلاحية VIP {selectedRule.level} الحصرية: صورة رمزية متحركة (GIF) مجانية بالكامل
+                    </p>
+                    <p className="text-[11px] text-amber-100/80">
+                      تغيير الصورة الشخصية المتحركة (GIF) مجاناً وبلا حدود دون دفع 300,000 كوينز (متاحة لمستويات VIP 7 و 8 و 9 و 10).
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Independent Expiration Status Table for ALL 10 Approved Tiers */}

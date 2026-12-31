@@ -40,14 +40,30 @@ import {
   type FirestoreWalletInvoice,
 } from '../lib/walletFirestore';
 
+import type {
+  AppPricingConfig,
+  MonthEndBonusConfig,
+  VipMonthEndBonusConfig,
+} from '../lib/pricingConfig';
+import {
+  computeMonthEndBonusWindow,
+} from '../lib/pricingConfig';
+import { MonthEndRechargePromoCard } from '../components/MonthEndRechargePromoCard';
+import { VipMonthEndPromoCard } from '../components/VipMonthEndPromoCard';
+
 interface WalletScreenProps {
   initialTab: 'recharge' | 'exchange' | 'invoice';
   coins: number;
+  isInfiniteCoins?: boolean;
+  hasActiveAgency?: boolean;
   diamonds: number;
   vipPoints: number;
   invoices: InvoiceRecord[];
   firebaseUser: User | null;
   firestoreWallet: FirestoreUserWallet | null;
+  monthEndBonusConfig?: MonthEndBonusConfig | null;
+  vipMonthEndBonusConfig?: VipMonthEndBonusConfig | null;
+  pricingConfig?: AppPricingConfig | null;
   onRecharge: (coinsAmount: number, priceUsd: string) => void;
   onExchange: (
     diamondsToConvert: number,
@@ -100,11 +116,15 @@ const TempleGoldCoinSVG: React.FC<{ className?: string }> = ({ className = 'w-11
 export const WalletScreen: React.FC<WalletScreenProps> = ({
   initialTab,
   coins,
+  isInfiniteCoins = false,
+  hasActiveAgency = false,
   diamonds,
   vipPoints,
   invoices,
   firebaseUser,
   firestoreWallet,
+  monthEndBonusConfig = null,
+  vipMonthEndBonusConfig = null,
   onExchange,
   onOpenRechargeAgency,
   onToast,
@@ -128,7 +148,11 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
   const [walletError, setWalletError] = useState<string | null>(null);
 
   const isAdmin = isUserAdminEmail(firebaseUser, firestoreWallet);
-  const displayCoins = firebaseUser && firestoreWallet ? firestoreWallet.coins : coins;
+  const displayCoins = hasActiveAgency
+    ? coins
+    : firebaseUser && firestoreWallet
+      ? firestoreWallet.coins
+      : coins;
   const displayVipPoints = firebaseUser && firestoreWallet ? firestoreWallet.vipPoints : vipPoints;
   const displayDiamonds = firebaseUser && firestoreWallet ? firestoreWallet.diamonds : diamonds;
   const packagesToRender = livePackages.length > 0 ? livePackages : RECHARGE_PACKAGES;
@@ -238,10 +262,18 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
   const handleApproveOrder = async (order: FirestoreRechargeOrder) => {
     setBusyId(order.id);
     try {
-      await approveRechargeOrder(order);
-      onToast?.(
-        `تم تأكيد الطلب وإضافة ${order.coins.toLocaleString('en-US')} كوينز و${order.vipPoints.toLocaleString('en-US')} نقطة VIP تلقائياً`
-      );
+      const res = await approveRechargeOrder(order);
+      const parts: string[] = [
+        `تم تأكيد الطلب وإضافة ${order.coins.toLocaleString('en-US')} كوينز`,
+      ];
+      if (res.bonusCoins > 0) {
+        parts.push(`+ ${res.bonusCoins.toLocaleString('en-US')} كوينز بونص (${res.bonusPercent}%)`);
+      }
+      parts.push(`و${order.vipPoints.toLocaleString('en-US')} نقطة VIP`);
+      if (res.bonusVipPoints > 0) {
+        parts.push(`+ ${res.bonusVipPoints.toLocaleString('en-US')} VIP إضافية (${res.bonusVipPercent}%)`);
+      }
+      onToast?.(parts.join(' '));
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'تعذر تأكيد الطلب';
       setWalletError(msg);
@@ -430,14 +462,65 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
             </div>
           )}
 
+          {/* Month-End 4-Day Recharge Bonus Card (Visible strictly when active) */}
+          {monthEndBonusConfig && computeMonthEndBonusWindow(monthEndBonusConfig).isActiveNow && (() => {
+            const now = new Date();
+            const earnedThisMonth = firestoreInvoices.reduce((sum, inv) => {
+              if (!inv.title?.includes('عرض نهاية الشهر') || inv.status !== 'completed') return sum;
+              const dt = inv.createdAt?.toDate?.();
+              if (!dt || dt.getMonth() !== now.getMonth() || dt.getFullYear() !== now.getFullYear()) return sum;
+              return sum + Math.max(0, Number(inv.deltaCoins ?? 0));
+            }, 0);
+            return (
+              <div className="mb-5">
+                <MonthEndRechargePromoCard
+                  config={monthEndBonusConfig}
+                  earnedBonusCoins={earnedThisMonth}
+                  variant="light"
+                />
+              </div>
+            );
+          })()}
+
+          {/* Month-End 3-Day 100% VIP Points Bonus Card (Visible strictly when active) */}
+          {vipMonthEndBonusConfig && computeMonthEndBonusWindow(vipMonthEndBonusConfig).isActiveNow && (() => {
+            const now = new Date();
+            const earnedVipThisMonth = firestoreInvoices.reduce((sum, inv) => {
+              if (!inv.title?.includes('نقاط VIP نهاية الشهر') || inv.status !== 'completed') return sum;
+              const dt = inv.createdAt?.toDate?.();
+              if (!dt || dt.getMonth() !== now.getMonth() || dt.getFullYear() !== now.getFullYear()) return sum;
+              return sum + Math.max(0, Number(inv.deltaVipPoints ?? 0));
+            }, 0);
+            return (
+              <div className="mb-5">
+                <VipMonthEndPromoCard
+                  config={vipMonthEndBonusConfig}
+                  earnedBonusVipPoints={earnedVipThisMonth}
+                  variant="light"
+                />
+              </div>
+            );
+          })()}
+
           {/* Top Balance Card (Exact layout from screenshot) */}
           <div className="rounded-2xl bg-[#F3F6EE] border border-[#DEE4D8] px-4 py-4 mb-5 flex items-center gap-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
             <TempleGoldCoinSVG className="w-12 h-12 shrink-0" />
             <div className="flex-1 text-right min-w-0">
-              <p className="text-xs font-semibold text-[#5C6E66]">رصيد الكوينزات الحالي</p>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-[#5C6E66]">رصيد الكوينزات الحالي</p>
+                {isInfiniteCoins ? (
+                  <span className="text-[10px] font-extrabold text-[#9A6B05] bg-[#FEF3C7] border border-[#F59E0B]/40 rounded-full px-2 py-0.5">
+                    مالك المنصة · لا نهائي
+                  </span>
+                ) : hasActiveAgency ? (
+                  <span className="text-[10px] font-extrabold text-emerald-800 bg-emerald-100 border border-emerald-300 rounded-full px-2 py-0.5">
+                    متزامن مع وكالة الشحن
+                  </span>
+                ) : null}
+              </div>
               <div className="flex flex-wrap items-baseline justify-between gap-2 mt-0.5">
                 <p className="text-2xl sm:text-3xl font-extrabold text-[#C99B1D] tabular-nums leading-tight">
-                  {displayCoins.toLocaleString('en-US')}
+                  {isInfiniteCoins ? '∞' : coins.toLocaleString('en-US')}
                 </p>
                 <span className="text-xs font-bold text-[#4A6258] tabular-nums bg-white/80 border border-[#DCE3D7] rounded-full px-2.5 py-0.5">
                   {displayVipPoints.toLocaleString('en-US')} نقطة VIP
@@ -467,6 +550,18 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
           <div className="grid grid-cols-2 gap-3.5 mb-5">
             {packagesToRender.map((pkg) => {
               const exactVipPoints = Math.floor(pkg.coins / 1000);
+              const bonusWin = monthEndBonusConfig ? computeMonthEndBonusWindow(monthEndBonusConfig) : null;
+              const pkgBonusCoins =
+                bonusWin && bonusWin.isActiveNow && bonusWin.bonusPercent > 0
+                  ? Math.floor(pkg.coins * (bonusWin.bonusPercent / 100))
+                  : 0;
+              const vipBonusWin = vipMonthEndBonusConfig
+                ? computeMonthEndBonusWindow(vipMonthEndBonusConfig)
+                : null;
+              const pkgBonusVip =
+                vipBonusWin && vipBonusWin.isActiveNow && vipBonusWin.bonusPercent > 0
+                  ? Math.floor(exactVipPoints * (vipBonusWin.bonusPercent / 100))
+                  : 0;
               return (
                 <div
                   key={pkg.id}
@@ -476,9 +571,20 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                   <p className="text-xl sm:text-[22px] font-extrabold text-[#D09F23] tabular-nums leading-tight">
                     {pkg.coins.toLocaleString('en-US')}
                   </p>
-                  <p className="text-xs font-semibold text-[#5E6E67] tabular-nums mt-1 mb-4">
+                  {pkgBonusCoins > 0 && (
+                    <p className="text-[11px] font-extrabold text-[#EA580C] tabular-nums mt-0.5">
+                      +{pkgBonusCoins.toLocaleString('en-US')} بونص ({bonusWin?.bonusPercent}%)
+                    </p>
+                  )}
+                  <p className="text-xs font-semibold text-[#5E6E67] tabular-nums mt-1">
                     {exactVipPoints.toLocaleString('en-US')} نقطة VIP
                   </p>
+                  {pkgBonusVip > 0 && (
+                    <p className="text-[11px] font-extrabold text-[#7C3AED] tabular-nums mt-0.5">
+                      +{pkgBonusVip.toLocaleString('en-US')} VIP ({vipBonusWin?.bonusPercent}%)
+                    </p>
+                  )}
+                  <div className="mb-3" />
                   <button
                     type="button"
                     onClick={() => setSelectedPkgModal(pkg)}
@@ -905,6 +1011,28 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
             <p className="text-sm font-bold text-[#4C655B] tabular-nums mt-1">
               +{Math.floor(selectedPkgModal.coins / 1000).toLocaleString('en-US')} نقطة VIP · {selectedPkgModal.price}
             </p>
+            {(() => {
+              const coinWin = monthEndBonusConfig ? computeMonthEndBonusWindow(monthEndBonusConfig) : null;
+              const vipWin = vipMonthEndBonusConfig ? computeMonthEndBonusWindow(vipMonthEndBonusConfig) : null;
+              const baseVip = Math.floor(selectedPkgModal.coins / 1000);
+              const bCoins = coinWin?.isActiveNow ? Math.floor(selectedPkgModal.coins * (coinWin.bonusPercent / 100)) : 0;
+              const bVip = vipWin?.isActiveNow ? Math.floor(baseVip * (vipWin.bonusPercent / 100)) : 0;
+              if (bCoins <= 0 && bVip <= 0) return null;
+              return (
+                <div className="mt-2.5 rounded-xl bg-[#F3E8FF] border border-[#DDD6FE] px-3 py-2 text-[11px] font-extrabold space-y-1 tabular-nums">
+                  {bCoins > 0 && (
+                    <p className="text-[#EA580C]">
+                      مكافأة الكوينز ({coinWin?.bonusPercent}%): +{bCoins.toLocaleString('en-US')} كوينز إضافية
+                    </p>
+                  )}
+                  {bVip > 0 && (
+                    <p className="text-[#6D28D9]">
+                      مكافأة VIP ({vipWin?.bonusPercent}%): +{bVip.toLocaleString('en-US')} نقطة VIP إضافية
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
             <div className="rounded-xl bg-[#E5EEE8] border border-[#CADBD0] p-3 text-xs text-[#1F4236] leading-relaxed mt-4 mb-5">
               سيتم تسجيل الطلب كـ «قيد المراجعة» في قاعدة بيانات <strong>{FIREBASE_PROJECT_ID}</strong> ليتم تنفيذه عبر وكالة الشحن المعتمدة دون إضافة رصيد وهمي.
             </div>

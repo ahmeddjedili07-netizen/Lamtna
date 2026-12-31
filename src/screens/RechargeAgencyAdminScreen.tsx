@@ -6,36 +6,29 @@ import {
   X,
   PlusCircle,
   Package,
-  ShieldCheck,
   Sliders,
   History,
-  LogOut,
   Users,
   PauseCircle,
   PlayCircle,
   AlertCircle,
 } from 'lucide-react';
 import type {
-  AdminAuthStatus,
   RechargeAgencyAdminOverview,
   RechargeAgencyLevel,
   RechargeAgencyPackage,
 } from '../types/rechargeAgency';
 import {
-  adminAdjustBalance,
-  adminCreateAgency,
-  adminGrantPackage,
-  adminReviewPurchaseRequest,
-  adminReviewWithdrawal,
-  adminUpdateAgency,
-  adminUpdatePackage,
-  adminUpdateSettings,
-  claimAdminPassword,
-  fetchAdminAuthStatus,
-  fetchAdminOverview,
-  loginAdminPassword,
-  logoutAdminSession,
-} from '../utils/rechargeAgencyApi';
+  adminAdjustAgencyBalanceInFirestore,
+  adminCreateAgencyInFirestore,
+  adminGrantPackageInFirestore,
+  adminReviewPurchaseRequestInFirestore,
+  adminReviewWithdrawalInFirestore,
+  adminSavePackageInFirestore,
+  adminSaveSettingsInFirestore,
+  adminUpdateAgencyInFirestore,
+  subscribeAdminAgencyOverview,
+} from '../lib/rechargeAgencyFirestore';
 import {
   SUPPORTED_TIMEZONES,
   formatCoins,
@@ -45,8 +38,9 @@ import {
 
 interface RechargeAgencyAdminScreenProps {
   currentUserId: string;
+  currentAccountId?: string;
   currentUserName: string;
-  onAgencyCoinsMaybeChanged: () => void;
+  onAgencyCoinsMaybeChanged?: () => void;
   onToast: (msg: string) => void;
   onBack: () => void;
 }
@@ -57,31 +51,25 @@ function formatDt(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-    d.getDate()
+    d.getDate(),
   ).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(
-    d.getMinutes()
+    d.getMinutes(),
   ).padStart(2, '0')}`;
 }
 
 export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps> = ({
   currentUserId,
+  currentAccountId,
   currentUserName,
-  onAgencyCoinsMaybeChanged,
   onToast,
   onBack,
 }) => {
-  const [token, setToken] = useState<string | null>(null);
-  const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
-  const [passwordInput, setPasswordInput] = useState('');
-  const [passwordConfirm, setPasswordConfirm] = useState('');
-  const [authError, setAuthError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
   const [overview, setOverview] = useState<RechargeAgencyAdminOverview | null>(null);
   const [tab, setTab] = useState<AdminTab>('agencies');
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // Create Agency Form
+  // Create Agency Form (accepts numeric Account ID like 50910963 OR Firebase UID)
   const [newUserId, setNewUserId] = useState('');
   const [newOwnerName, setNewOwnerName] = useState('');
   const [newAgencyName, setNewAgencyName] = useState('');
@@ -96,13 +84,16 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
   const [adjustNote, setAdjustNote] = useState('');
 
   // Editable package drafts
-  const [pkgDrafts, setPkgDrafts] = useState<Record<number, { priceUsd: string; baseCoins: string; bonusPercent: string }>>({});
+  const [pkgDrafts, setPkgDrafts] = useState<
+    Record<number, { priceUsd: string; baseCoins: string; bonusPercent: string }>
+  >({});
 
   // Settings drafts
   const [tzDraft, setTzDraft] = useState('Asia/Riyadh');
   const [coinsPerUsdDraft, setCoinsPerUsdDraft] = useState('50000');
   const [targetPctDraft, setTargetPctDraft] = useState('100');
   const [immPctDraft, setImmPctDraft] = useState('50');
+  const [draftsInitialized, setDraftsInitialized] = useState(false);
 
   // Global Ledger filter
   const [ledgerAgencyFilter, setLedgerAgencyFilter] = useState('all');
@@ -123,157 +114,45 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
     setImmPctDraft(String(ov.settings.packageImmediateTargetPercent));
   }, []);
 
-  const checkAuth = useCallback(async (activeToken: string | null) => {
-    try {
-      const status = await fetchAdminAuthStatus(activeToken);
-      setAuthStatus(status);
-      if (status.authenticated && activeToken) {
-        const ov = await fetchAdminOverview(activeToken);
+  useEffect(() => {
+    const unsub = subscribeAdminAgencyOverview(
+      (ov) => {
         setOverview(ov);
-        hydrateDrafts(ov);
-      }
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'تعذر التحقق من حالة الإدارة');
-    }
+        setDraftsInitialized((already) => {
+          if (!already) hydrateDrafts(ov);
+          return true;
+        });
+      },
+      (err) => {
+        setActionError(err.message || 'تعذر الاتصال بقاعدة بيانات الوكالات');
+      },
+    );
+    return unsub;
   }, [hydrateDrafts]);
 
-  useEffect(() => {
-    checkAuth(token);
-  }, [checkAuth, token]);
-
-  const handleClaimOrLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError(null);
-    if (!authStatus) return;
-    setBusy(true);
-    try {
-      if (!authStatus.configured) {
-        if (passwordInput.trim().length < 6) {
-          throw new Error('كلمة المرور يجب أن تكون 6 أحرف على الأقل.');
-        }
-        if (passwordInput !== passwordConfirm) {
-          throw new Error('كلمتا المرور غير متطابقتين.');
-        }
-        const res = await claimAdminPassword(passwordInput.trim());
-        setToken(res.token);
-        setPasswordInput('');
-        setPasswordConfirm('');
-        onToast('تم إعداد كلمة مرور الإدارة وتسجيل الدخول بنجاح');
-      } else {
-        const res = await loginAdminPassword(passwordInput.trim());
-        setToken(res.token);
-        setPasswordInput('');
-        onToast('تم تسجيل الدخول إلى لوحة الإدارة');
-      }
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'فشل تسجيل الدخول');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleLogout = async () => {
-    await logoutAdminSession(token).catch(() => {});
-    setToken(null);
-    setOverview(null);
-    onToast('تم تسجيل الخروج من لوحة الإدارة');
-  };
-
-  const runAdminAction = async (fn: (t: string) => Promise<{ message: string; overview: RechargeAgencyAdminOverview }>) => {
-    if (!token) return;
+  const runAdminAction = async (fn: () => Promise<{ ok: true; message: string }>) => {
     setBusy(true);
     setActionError(null);
     try {
-      const res = await fn(token);
-      setOverview(res.overview);
-      hydrateDrafts(res.overview);
-      onAgencyCoinsMaybeChanged();
+      const res = await fn();
       onToast(res.message);
+      return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'تعذر تنفيذ العملية الإدارية';
       setActionError(msg);
       onToast(msg);
+      return false;
     } finally {
       setBusy(false);
     }
   };
 
-  // Unauthenticated View (Inline First-run Claim OR Login)
-  if (!token || !overview) {
-    const isClaim = authStatus && !authStatus.configured;
+  if (!overview) {
     return (
-      <div className="min-h-screen w-full bg-gradient-to-b from-[#070B18] via-[#0B1124] to-[#04060E] text-white flex items-center justify-center p-4">
-        <div className="w-full max-w-md rounded-3xl bg-[#10162B]/95 border border-[#FFD700]/35 p-6 sm:p-7 shadow-2xl">
-          <div className="flex items-center justify-between mb-6">
-            <div className="flex items-center gap-2.5">
-              <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-[#FFD700]/45 flex items-center justify-center text-[#FFD700]">
-                <ShieldCheck className="w-5 h-5" />
-              </div>
-              <div>
-                <h1 className="text-lg font-extrabold text-white">لوحة إدارة وكالات الشحن</h1>
-                <p className="text-[11px] text-white/60">
-                  {isClaim ? 'إعداد كلمة مرور الإدارة لأول مرة' : 'تسجيل الدخول الآمن للإدارة'}
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={onBack}
-              className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center text-white cursor-pointer"
-              aria-label="رجوع"
-            >
-              <ChevronRight className="w-5 h-5" />
-            </button>
-          </div>
-
-          {isClaim && (
-            <div className="rounded-xl bg-amber-500/10 border border-[#FFD700]/30 p-3.5 text-xs text-amber-100/90 mb-5 leading-relaxed">
-              لم يتم تعيين <span className="font-mono">ADMIN_PASSCODE</span> في متغيرات البيئة بعد. يمكنك إنشاء كلمة مرور الإدارة الآن لتأمين اللوحة مباشرةً (تُحفظ مشفرةً على الخادم وتُقفل تلقائياً بعد الإعداد).
-            </div>
-          )}
-
-          {authError && (
-            <div className="rounded-xl bg-rose-950/75 border border-rose-400/45 p-3 text-xs text-rose-100 mb-4 flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{authError}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleClaimOrLogin} className="space-y-4">
-            <div>
-              <label className="block text-xs font-bold text-white/75 mb-1.5">
-                {isClaim ? 'اختر كلمة مرور الإدارة (6 أحرف فأكثر)' : 'كلمة مرور الإدارة'}
-              </label>
-              <input
-                type="password"
-                value={passwordInput}
-                onChange={(e) => setPasswordInput(e.target.value)}
-                required
-                className="w-full h-12 rounded-xl bg-black/45 border border-white/20 px-4 text-sm text-white focus:outline-none focus:border-[#FFD700]"
-              />
-            </div>
-
-            {isClaim && (
-              <div>
-                <label className="block text-xs font-bold text-white/75 mb-1.5">تأكيد كلمة المرور</label>
-                <input
-                  type="password"
-                  value={passwordConfirm}
-                  onChange={(e) => setPasswordConfirm(e.target.value)}
-                  required
-                  className="w-full h-12 rounded-xl bg-black/45 border border-white/20 px-4 text-sm text-white focus:outline-none focus:border-[#FFD700]"
-                />
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={busy || !authStatus}
-              className="w-full h-12 rounded-xl bg-gradient-to-r from-[#FDE68A] via-[#F59E0B] to-[#D97706] text-[#2F1503] text-sm font-extrabold disabled:opacity-45 cursor-pointer"
-            >
-              {busy ? 'جارٍ التحقق...' : isClaim ? 'حفظ كلمة المرور والدخول' : 'دخول لوحة الإدارة'}
-            </button>
-          </form>
+      <div className="min-h-screen w-full bg-gradient-to-b from-[#060916] via-[#0B1124] to-[#050711] text-white flex items-center justify-center p-6">
+        <div className="text-center space-y-3">
+          <div className="w-9 h-9 rounded-full border-2 border-[#FFD700]/30 border-t-[#FFD700] animate-spin mx-auto" />
+          <p className="text-xs text-white/70 font-bold">جارٍ مزامنة لوحة إدارة وكالات الشحن...</p>
         </div>
       </div>
     );
@@ -284,8 +163,10 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
     overview.withdrawals.filter((w) => w.status === 'pending').length;
 
   const filteredLedger = overview.ledger.filter((entry) =>
-    ledgerAgencyFilter === 'all' ? true : entry.agencyId === ledgerAgencyFilter
+    ledgerAgencyFilter === 'all' ? true : entry.agencyId === ledgerAgencyFilter,
   );
+
+  const ownerQuickId = currentAccountId || currentUserId;
 
   return (
     <div className="min-h-screen w-full bg-gradient-to-b from-[#060916] via-[#0B1124] to-[#050711] text-white pb-24">
@@ -311,14 +192,9 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 px-3.5 h-9 rounded-full bg-white/[0.06] hover:bg-rose-500/20 border border-white/15 text-xs font-bold text-white/85 cursor-pointer"
-          >
-            <LogOut className="w-4 h-4" />
-            <span>خروج</span>
-          </button>
+          <span className="inline-flex items-center gap-1.5 px-3 h-8 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[11px] font-extrabold text-emerald-300">
+            محفوظ سحابياً (دائم)
+          </span>
         </header>
 
         {actionError && (
@@ -361,18 +237,18 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-extrabold text-[#FFE066] flex items-center gap-2">
                   <PlusCircle className="w-4 h-4" />
-                  <span>إنشاء وكالة شحن جديدة</span>
+                  <span>إنشاء / تفعيل وكالة شحن دائمة</span>
                 </h2>
                 <button
                   type="button"
                   onClick={() => {
-                    setNewUserId(currentUserId);
+                    setNewUserId(ownerQuickId);
                     setNewOwnerName(currentUserName);
                     setNewAgencyName(`وكالة ${currentUserName}`);
                   }}
                   className="text-xs font-bold text-amber-300 hover:underline cursor-pointer"
                 >
-                  تعبئة بيانات حسابي ({currentUserName} · {currentUserId})
+                  تعبئة بيانات حسابي ({currentUserName} · {ownerQuickId})
                 </button>
               </div>
 
@@ -381,14 +257,14 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                   type="text"
                   value={newUserId}
                   onChange={(e) => setNewUserId(e.target.value)}
-                  placeholder="معرّف المالك (ID)"
+                  placeholder="آيدي الحساب (مثال: 50910963)"
                   className="h-11 rounded-xl bg-black/40 border border-white/15 px-3 text-sm text-white tabular-nums focus:outline-none focus:border-[#FFD700]"
                 />
                 <input
                   type="text"
                   value={newOwnerName}
                   onChange={(e) => setNewOwnerName(e.target.value)}
-                  placeholder="اسم المالك"
+                  placeholder="اسم المالك (اختياري)"
                   className="h-11 rounded-xl bg-black/40 border border-white/15 px-3 text-sm text-white focus:outline-none focus:border-[#FFD700]"
                 />
                 <input
@@ -427,25 +303,27 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() =>
-                    runAdminAction((t) =>
-                      adminCreateAgency(t, {
+                  onClick={async () => {
+                    const ok = await runAdminAction(() =>
+                      adminCreateAgencyInFirestore({
+                        adminUid: currentUserId,
                         requestId: generateRequestId('create'),
-                        userId: newUserId.trim(),
-                        ownerName: newOwnerName.trim(),
+                        userIdInput: newUserId.trim(),
+                        ownerName: newOwnerName.trim() || undefined,
                         agencyName: newAgencyName.trim(),
                         level: newLevel,
                         confirmInitialPackage: confirmInitialPkg,
-                      })
-                    ).then(() => {
+                      }),
+                    );
+                    if (ok) {
                       setNewUserId('');
                       setNewOwnerName('');
                       setNewAgencyName('');
-                    })
-                  }
+                    }
+                  }}
                   className="h-10 px-6 rounded-xl bg-gradient-to-r from-[#FDE68A] via-[#F59E0B] to-[#D97706] text-[#2F1503] text-xs font-extrabold cursor-pointer disabled:opacity-45"
                 >
-                  إنشاء الوكالة
+                  {busy ? 'جارٍ التفعيل...' : 'إنشاء وتفعيل الوكالة نهائياً'}
                 </button>
               </div>
             </div>
@@ -453,7 +331,7 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
             {/* Agencies List */}
             {overview.agencies.length === 0 ? (
               <div className="rounded-3xl bg-[#0D1426] border border-white/10 py-14 text-center text-white/50 text-sm">
-                لا توجد وكالات شحن مسجلة بعد — أنشئ أول وكالة من النموذج أعلاه.
+                لا توجد وكالات شحن مسجلة بعد — أنشئ أول وكالة من النموذج أعلاه باستخدام الآيدي الرقمي للحساب.
               </div>
             ) : (
               <div className="space-y-4">
@@ -482,13 +360,13 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                             </span>
                           </div>
                           <p className="text-xs text-white/60 tabular-nums mt-1">
-                            المالك: {ag.ownerName} (ID: {ag.userId}) · الباقات: {ag.totalPackagesPurchased}
+                            المالك: {ag.ownerName} · الباقات: {ag.totalPackagesPurchased}
                           </p>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-4 tabular-nums">
                           <div>
-                            <p className="text-[10px] text-white/55">المحفظة الموحدة</p>
+                            <p className="text-[10px] text-white/55">رصيد الوكالة</p>
                             <p className="text-sm font-extrabold text-[#FACC15]">{formatCoins(ag.coinBalance)}</p>
                           </div>
                           <div>
@@ -513,10 +391,10 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                             type="button"
                             disabled={busy}
                             onClick={() =>
-                              runAdminAction((t) =>
-                                adminUpdateAgency(t, ag.id, {
+                              runAdminAction(() =>
+                                adminUpdateAgencyInFirestore(ag.id, {
                                   status: ag.status === 'active' ? 'suspended' : 'active',
-                                })
+                                }),
                               )
                             }
                             className="h-9 w-9 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] flex items-center justify-center text-white/80 cursor-pointer"
@@ -554,11 +432,13 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                                 type="button"
                                 disabled={busy}
                                 onClick={() =>
-                                  runAdminAction((t) =>
-                                    adminGrantPackage(t, ag.id, {
+                                  runAdminAction(() =>
+                                    adminGrantPackageInFirestore({
+                                      adminUid: currentUserId,
+                                      agencyId: ag.id,
                                       requestId: generateRequestId('gpkg'),
                                       level: grantPkgLevel,
-                                    })
+                                    }),
                                   )
                                 }
                                 className="h-10 px-4 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold cursor-pointer shrink-0"
@@ -599,16 +479,19 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                               <button
                                 type="button"
                                 disabled={busy}
-                                onClick={() =>
-                                  runAdminAction((t) =>
-                                    adminAdjustBalance(t, ag.id, {
+                                onClick={async () => {
+                                  const ok = await runAdminAction(() =>
+                                    adminAdjustAgencyBalanceInFirestore({
+                                      adminUid: currentUserId,
+                                      agencyId: ag.id,
                                       requestId: generateRequestId('adj'),
                                       mode: adjustMode,
                                       coinsAmount: Math.floor(Number(adjustCoins)),
                                       note: adjustNote.trim() || undefined,
-                                    })
-                                  ).then(() => setAdjustNote(''))
-                                }
+                                    }),
+                                  );
+                                  if (ok) setAdjustNote('');
+                                }}
                                 className="h-10 px-4 rounded-xl bg-sky-600 text-white text-xs font-extrabold cursor-pointer shrink-0"
                               >
                                 تنفيذ
@@ -700,12 +583,12 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                         type="button"
                         disabled={busy}
                         onClick={() =>
-                          runAdminAction((t) =>
-                            adminUpdatePackage(t, p.level, {
+                          runAdminAction(() =>
+                            adminSavePackageInFirestore(currentUserId, p.level, {
                               priceUsd: Number(draft.priceUsd),
                               baseCoins: Math.floor(Number(draft.baseCoins)),
                               bonusPercent: Number(draft.bonusPercent),
-                            })
+                            }),
                           )
                         }
                         className="w-full h-10 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold cursor-pointer"
@@ -724,7 +607,7 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
         {tab === 'requests' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             <div className="rounded-3xl bg-[#0E1529] border border-white/12 p-5 space-y-3">
-              <h2 className="text-base font-extrabold text-amber-200">طلبات شراء الباقات</h2>
+              <h2 className="text-base font-extrabold text-amber-200">طلبات شراء الباقات وتفعيل الوكالات</h2>
               {overview.purchaseRequests.length === 0 ? (
                 <p className="text-xs text-white/45 py-8 text-center">لا توجد طلبات باقات</p>
               ) : (
@@ -736,7 +619,7 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                           {req.agencyName} — Level {req.level}
                         </p>
                         <p className="text-[11px] text-white/60 tabular-nums">
-                          {req.ownerName} (ID: {req.userId}) · {formatUsd(req.priceUsd)} · {formatCoins(req.expectedTotalCoins)} كوينز
+                          {req.ownerName} · {formatUsd(req.priceUsd)} · {formatCoins(req.expectedTotalCoins)} كوينز
                         </p>
                         <p className="text-[10px] text-white/45 tabular-nums">{formatDt(req.requestedAt)}</p>
                       </div>
@@ -749,7 +632,15 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => runAdminAction((t) => adminReviewPurchaseRequest(t, req.id, 'approve'))}
+                          onClick={() =>
+                            runAdminAction(() =>
+                              adminReviewPurchaseRequestInFirestore({
+                                adminUid: currentUserId,
+                                reqId: req.id,
+                                action: 'approve',
+                              }),
+                            )
+                          }
                           className="flex-1 h-9 rounded-xl bg-emerald-600 text-xs font-extrabold text-white flex items-center justify-center gap-1 cursor-pointer"
                         >
                           <Check className="w-4 h-4" /> تأكيد ومنح
@@ -757,7 +648,15 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => runAdminAction((t) => adminReviewPurchaseRequest(t, req.id, 'reject'))}
+                          onClick={() =>
+                            runAdminAction(() =>
+                              adminReviewPurchaseRequestInFirestore({
+                                adminUid: currentUserId,
+                                reqId: req.id,
+                                action: 'reject',
+                              }),
+                            )
+                          }
                           className="flex-1 h-9 rounded-xl bg-rose-600/80 text-xs font-extrabold text-white flex items-center justify-center gap-1 cursor-pointer"
                         >
                           <X className="w-4 h-4" /> رفض
@@ -795,7 +694,15 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => runAdminAction((t) => adminReviewWithdrawal(t, wd.id, 'approve'))}
+                          onClick={() =>
+                            runAdminAction(() =>
+                              adminReviewWithdrawalInFirestore({
+                                adminUid: currentUserId,
+                                wdId: wd.id,
+                                action: 'approve',
+                              }),
+                            )
+                          }
                           className="flex-1 h-9 rounded-xl bg-emerald-600 text-xs font-extrabold text-white flex items-center justify-center gap-1 cursor-pointer"
                         >
                           <Check className="w-4 h-4" /> موافقة وصرف
@@ -803,7 +710,15 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => runAdminAction((t) => adminReviewWithdrawal(t, wd.id, 'reject'))}
+                          onClick={() =>
+                            runAdminAction(() =>
+                              adminReviewWithdrawalInFirestore({
+                                adminUid: currentUserId,
+                                wdId: wd.id,
+                                action: 'reject',
+                              }),
+                            )
+                          }
                           className="flex-1 h-9 rounded-xl bg-rose-600/80 text-xs font-extrabold text-white flex items-center justify-center gap-1 cursor-pointer"
                         >
                           <X className="w-4 h-4" /> رفض وإرجاع
@@ -832,7 +747,7 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
                 <option value="all">جميع الوكالات</option>
                 {overview.agencies.map((a) => (
                   <option key={a.id} value={a.id}>
-                    {a.agencyName} ({a.userId})
+                    {a.agencyName} ({a.ownerName})
                   </option>
                 ))}
               </select>
@@ -842,11 +757,14 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
             ) : (
               <div className="space-y-2 max-h-[600px] overflow-y-auto">
                 {filteredLedger.map((entry) => (
-                  <div key={entry.id} className="rounded-xl bg-black/30 border border-white/[0.08] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div
+                    key={entry.id}
+                    className="rounded-xl bg-black/30 border border-white/[0.08] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                  >
                     <div className="min-w-0">
                       <p className="font-bold text-white">{entry.note}</p>
                       <p className="text-[11px] text-white/50 tabular-nums mt-0.5">
-                        الوكالة: {entry.agencyName} · من {entry.senderName} إلى {entry.recipientName} · {formatDt(entry.timestamp)}
+                        الوكالة: {entry.agencyName} · من {entry.senderName} إلى {entry.recipientName} ({entry.recipientId}) · {formatDt(entry.timestamp)}
                       </p>
                     </div>
                     <div className="text-left shrink-0 tabular-nums">
@@ -927,13 +845,13 @@ export const RechargeAgencyAdminScreen: React.FC<RechargeAgencyAdminScreenProps>
               type="button"
               disabled={busy}
               onClick={() =>
-                runAdminAction((t) =>
-                  adminUpdateSettings(t, {
+                runAdminAction(() =>
+                  adminSaveSettingsInFirestore(currentUserId, {
                     timeZone: tzDraft,
                     coinsPerUsd: Math.floor(Number(coinsPerUsdDraft)),
                     targetProfitPercent: Number(targetPctDraft),
                     packageImmediateTargetPercent: Number(immPctDraft),
-                  })
+                  }),
                 )
               }
               className="h-11 px-8 rounded-xl bg-gradient-to-r from-[#FDE68A] via-[#F59E0B] to-[#D97706] text-[#2F1503] text-sm font-extrabold cursor-pointer"

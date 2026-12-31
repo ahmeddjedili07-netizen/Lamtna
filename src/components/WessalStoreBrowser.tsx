@@ -1,9 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ArrowRight,
   Clock,
   Coins,
-  Folder,
   Gift,
   Image as ImageIcon,
   RefreshCw,
@@ -13,8 +11,9 @@ import {
   X,
 } from 'lucide-react';
 import {
-  listWessalFolder,
-  probeWessalCandidates,
+  fetchWessalStoreSectionFlattened,
+  getCachedStoreSectionSync,
+  loadCachedStoreSection,
   WESSAL_STORE_SECTIONS,
   type StoreSectionConfig,
   type WessalFolderListing,
@@ -22,16 +21,20 @@ import {
 } from '../services/wessalStorage';
 import {
   formatRemainingCountdown,
+  inventoryToLoadout,
   isOwnedAssetActive,
   loadUserStoreInventory,
   purchaseStoreAsset,
   equipStoreAsset,
-  STORE_SECTION_PRICING,
   type EquippedStoreLoadout,
   type OwnedStoreAsset,
   type StoreCategoryId,
   type UserStoreInventory,
 } from '../utils/storeInventory';
+import {
+  resolveStoreSectionPrice,
+  type AppPricingConfig,
+} from '../lib/pricingConfig';
 import { SvgaPlayer } from './SvgaPlayer';
 import { AlphaVideoPlayer } from './AlphaVideoPlayer';
 import { VoiceWaveRing } from './VoiceWaveRing';
@@ -42,6 +45,8 @@ interface WessalStoreBrowserProps {
   profileName: string;
   profileAvatar: string;
   coins: number;
+  isInfiniteCoins?: boolean;
+  pricingConfig?: AppPricingConfig | null;
   onSpendCoins: (amount: number, reason: string) => boolean;
   onLoadoutChange?: (loadout: EquippedStoreLoadout) => void;
   onGiftItem?: (sectionLabel: string, item: WessalStorageItem, priceCoins: number) => void;
@@ -71,16 +76,21 @@ export const WessalStoreBrowser: React.FC<WessalStoreBrowserProps> = ({
   profileName,
   profileAvatar,
   coins,
+  isInfiniteCoins = false,
+  pricingConfig = null,
   onSpendCoins,
   onLoadoutChange,
   onGiftItem,
   onToast,
 }) => {
   const [section, setSection] = useState<StoreSectionConfig>(WESSAL_STORE_SECTIONS[0]);
-  const [listing, setListing] = useState<WessalFolderListing | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [pathStack, setPathStack] = useState<string[]>([]);
-  const [selectedItem, setSelectedItem] = useState<WessalStorageItem | null>(null);
+  const [listing, setListing] = useState<WessalFolderListing | null>(
+    () => getCachedStoreSectionSync(WESSAL_STORE_SECTIONS[0].id),
+  );
+  const [loading, setLoading] = useState(() => !getCachedStoreSectionSync(WESSAL_STORE_SECTIONS[0].id));
+  const [selectedItem, setSelectedItem] = useState<WessalStorageItem | null>(
+    () => getCachedStoreSectionSync(WESSAL_STORE_SECTIONS[0].id)?.items[0] ?? null,
+  );
   const [previewModalItem, setPreviewModalItem] = useState<WessalStorageItem | null>(null);
   const [inventory, setInventory] = useState<UserStoreInventory>(() => loadUserStoreInventory(uid));
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -100,11 +110,7 @@ export const WessalStoreBrowser: React.FC<WessalStoreBrowserProps> = ({
         }
         if (!expiredFound) return prev;
         const fresh = loadUserStoreInventory(uid);
-        onLoadoutChange?.({
-          frame: fresh.equipped.frame ? fresh.items[fresh.equipped.frame] ?? null : null,
-          entry: fresh.equipped.entry ? fresh.items[fresh.equipped.entry] ?? null : null,
-          wave: fresh.equipped.wave ? fresh.items[fresh.equipped.wave] ?? null : null,
-        });
+        onLoadoutChange?.(inventoryToLoadout(fresh, current));
         return fresh;
       });
     }, 1000);
@@ -115,34 +121,42 @@ export const WessalStoreBrowser: React.FC<WessalStoreBrowserProps> = ({
     setInventory(loadUserStoreInventory(uid));
   }, [uid]);
 
-  const loadSection = useCallback(async (cfg: StoreSectionConfig) => {
-    setLoading(true);
-    setPathStack([]);
-    setSelectedItem(null);
-    const res = await probeWessalCandidates(cfg.candidates);
-    setListing(res);
-    if (res.path) setPathStack([res.path]);
-    if (res.items.length > 0) setSelectedItem(res.items[0]);
-    setLoading(false);
-  }, []);
-
-  const openPath = useCallback(async (fullPath: string, push = true) => {
-    setLoading(true);
-    const res = await listWessalFolder(fullPath);
-    setListing(res);
-    if (res.items.length > 0) setSelectedItem(res.items[0]);
-    else setSelectedItem(null);
-    if (push) {
-      setPathStack((prev) => (prev[prev.length - 1] === fullPath ? prev : [...prev, fullPath]));
+  const loadSection = useCallback(async (cfg: StoreSectionConfig, forceRefresh = false) => {
+    // 1. Instant 0ms memory or ~4ms encrypted IndexedDB hydration
+    const syncCached = !forceRefresh ? getCachedStoreSectionSync(cfg.id) : null;
+    if (syncCached && syncCached.items.length > 0) {
+      setListing(syncCached);
+      setSelectedItem(syncCached.items[0] ?? null);
+      setLoading(false);
+    } else if (!forceRefresh) {
+      const vaultCached = await loadCachedStoreSection(cfg.id);
+      if (vaultCached && vaultCached.items.length > 0) {
+        setListing(vaultCached);
+        setSelectedItem(vaultCached.items[0] ?? null);
+        setLoading(false);
+      } else {
+        setLoading(true);
+        setSelectedItem(null);
+      }
+    } else {
+      setLoading(true);
     }
+
+    // 2. Fetch flattened live listing (automatically enters v1/ and any nested folders!)
+    const res = await fetchWessalStoreSectionFlattened(cfg.id, cfg.candidates, forceRefresh);
+    setListing(res);
+    setSelectedItem((prev) => {
+      if (prev && res.items.some((i) => i.fullPath === prev.fullPath)) return prev;
+      return res.items[0] ?? null;
+    });
     setLoading(false);
   }, []);
 
   useEffect(() => {
-    void loadSection(section);
+    void loadSection(section, false);
   }, [section, loadSection]);
 
-  const pricing = STORE_SECTION_PRICING[section.id as StoreCategoryId];
+  const pricing = resolveStoreSectionPrice(pricingConfig, section.id as StoreCategoryId);
 
   const ownedForSelected: OwnedStoreAsset | null = useMemo(() => {
     if (!selectedItem) return null;
@@ -155,20 +169,17 @@ export const WessalStoreBrowser: React.FC<WessalStoreBrowserProps> = ({
     return (
       (section.id === 'frames' && inventory.equipped.frame === selectedItem.fullPath) ||
       (section.id === 'entries' && inventory.equipped.entry === selectedItem.fullPath) ||
-      (section.id === 'waves' && inventory.equipped.wave === selectedItem.fullPath)
+      (section.id === 'waves' && inventory.equipped.wave === selectedItem.fullPath) ||
+      (section.id === 'banners' && inventory.equipped.banner === selectedItem.fullPath)
     );
   }, [selectedItem, ownedForSelected, section.id, inventory.equipped]);
 
   const emitLoadout = (inv: UserStoreInventory) => {
-    onLoadoutChange?.({
-      frame: inv.equipped.frame ? inv.items[inv.equipped.frame] ?? null : null,
-      entry: inv.equipped.entry ? inv.items[inv.equipped.entry] ?? null : null,
-      wave: inv.equipped.wave ? inv.items[inv.equipped.wave] ?? null : null,
-    });
+    onLoadoutChange?.(inventoryToLoadout(inv));
   };
 
   const handleBuy = (item: WessalStorageItem) => {
-    if (coins < pricing.priceCoins) {
+    if (!isInfiniteCoins && coins < pricing.priceCoins) {
       onToast(`رصيد الكوينزات غير كافٍ — المطلوب ${pricing.priceCoins.toLocaleString('en-US')} كوينز`);
       return;
     }
@@ -185,6 +196,10 @@ export const WessalStoreBrowser: React.FC<WessalStoreBrowserProps> = ({
       name: item.name,
       url: item.url,
       kind: item.kind,
+      overridePricing: {
+        priceCoins: pricing.priceCoins,
+        durationDays: pricing.durationDays,
+      },
     });
     setInventory(nextInv);
     emitLoadout(nextInv);
@@ -203,7 +218,7 @@ export const WessalStoreBrowser: React.FC<WessalStoreBrowserProps> = ({
   };
 
   const handleGift = (item: WessalStorageItem) => {
-    if (coins < pricing.priceCoins) {
+    if (!isInfiniteCoins && coins < pricing.priceCoins) {
       onToast(`رصيد الكوينزات غير كافٍ للإهداء — المطلوب ${pricing.priceCoins.toLocaleString('en-US')} كوينز`);
       return;
     }
@@ -259,15 +274,11 @@ export const WessalStoreBrowser: React.FC<WessalStoreBrowserProps> = ({
         <div className="flex items-center gap-2">
           <div className="inline-flex items-center gap-1.5 rounded-full bg-black/45 border border-[#FFD700]/35 px-3 py-1.5 text-xs font-extrabold text-[#FACC15] tabular-nums">
             <Coins className="w-3.5 h-3.5" />
-            <span>{coins.toLocaleString('en-US')}</span>
+            <span>{isInfiniteCoins ? '∞' : coins.toLocaleString('en-US')}</span>
           </div>
           <button
             type="button"
-            onClick={() =>
-              pathStack.length > 0
-                ? void openPath(pathStack[pathStack.length - 1], false)
-                : void loadSection(section)
-            }
+            onClick={() => void loadSection(section, true)}
             aria-label="تحديث"
             className="w-8 h-8 rounded-full border border-white/15 bg-white/5 hover:bg-white/10 flex items-center justify-center text-white cursor-pointer"
           >
@@ -328,7 +339,7 @@ export const WessalStoreBrowser: React.FC<WessalStoreBrowserProps> = ({
                   alt={profileName}
                   initials={profileName[0]}
                   sizeClass="w-[54%] h-[54%]"
-                  ringClass="border-2 border-cyan-300/70"
+                  ringClass="border border-white/25"
                 />
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                   {renderAssetInline(selectedItem, 320)}
@@ -372,32 +383,9 @@ export const WessalStoreBrowser: React.FC<WessalStoreBrowserProps> = ({
         )}
       </div>
 
-      {/* Automatic Subfolder Breadcrumbs */}
-      {pathStack.length > 1 && (
-        <div className="px-4 pt-3 flex flex-wrap items-center gap-1.5 text-[11px] text-purple-200/80">
-          <span>{section.label}</span>
-          {pathStack.map((seg, idx) => (
-            <React.Fragment key={seg}>
-              <ArrowRight className="w-3 h-3 text-white/30" />
-              <button
-                type="button"
-                onClick={() => {
-                  setPathStack(pathStack.slice(0, idx + 1));
-                  void openPath(seg, false);
-                }}
-                className="font-semibold text-amber-300 hover:underline cursor-pointer"
-                dir="auto"
-              >
-                {idx === 0 ? 'الرئيسية' : seg.split('/').pop()}
-              </button>
-            </React.Fragment>
-          ))}
-        </div>
-      )}
-
-      {/* Grid Body */}
+      {/* Grid Body (Auto-flattened directly from storage — zero v1 folder cards) */}
       <div className="p-4">
-        {loading && (
+        {loading && (!listing || listing.items.length === 0) && (
           <div className="grid grid-cols-3 gap-3">
             {[1, 2, 3, 4, 5, 6].map((n) => (
               <div key={n} className="aspect-square rounded-2xl bg-white/5 animate-pulse" />
@@ -414,27 +402,11 @@ export const WessalStoreBrowser: React.FC<WessalStoreBrowserProps> = ({
             </p>
             <button
               type="button"
-              onClick={() => void loadSection(section)}
+              onClick={() => void loadSection(section, true)}
               className="px-4 py-1.5 rounded-full bg-white/10 hover:bg-white/15 text-xs font-semibold text-white cursor-pointer"
             >
               إعادة المحاولة
             </button>
-          </div>
-        )}
-
-        {!loading && listing && listing.folders.length > 0 && (
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mb-4">
-            {listing.folders.map((folder) => (
-              <button
-                key={folder.fullPath}
-                type="button"
-                onClick={() => void openPath(folder.fullPath, true)}
-                className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 hover:border-[#FFD700]/50 p-3 text-right cursor-pointer"
-              >
-                <Folder className="w-4 h-4 text-amber-300 shrink-0" />
-                <span className="text-xs font-bold text-white truncate" dir="auto">{folder.name}</span>
-              </button>
-            ))}
           </div>
         )}
 
@@ -449,7 +421,8 @@ export const WessalStoreBrowser: React.FC<WessalStoreBrowserProps> = ({
                 owned &&
                 ((section.id === 'frames' && inventory.equipped.frame === item.fullPath) ||
                   (section.id === 'entries' && inventory.equipped.entry === item.fullPath) ||
-                  (section.id === 'waves' && inventory.equipped.wave === item.fullPath));
+                  (section.id === 'waves' && inventory.equipped.wave === item.fullPath) ||
+                  (section.id === 'banners' && inventory.equipped.banner === item.fullPath));
 
               return (
                 <button

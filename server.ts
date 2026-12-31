@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import { registerLiveKitRoutesAndProxy } from './src/server/livekitServer.ts';
 import type {
   AgencyProfitLogEntry,
   AgencyPurchaseRequest,
@@ -2092,6 +2094,149 @@ async function startServer() {
   });
 
   // =========================================================================
+  // AUTHENTICATED USER MEDIA UPLOAD & STREAMING FALLBACK (DM Images & Voice)
+  // =========================================================================
+
+  const MEDIA_UPLOAD_DIR = path.resolve(process.cwd(), 'data', 'uploads');
+  fs.mkdirSync(MEDIA_UPLOAD_DIR, { recursive: true });
+
+  const MEDIA_MIME_TO_EXT: Record<string, string> = {
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
+    'audio/webm': 'webm',
+    'audio/mp4': 'm4a',
+    'audio/x-m4a': 'm4a',
+    'audio/mpeg': 'mp3',
+    'audio/ogg': 'ogg',
+    'audio/aac': 'aac',
+  };
+
+  const MEDIA_EXT_TO_MIME: Record<string, string> = {
+    jpg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    webm: 'audio/webm',
+    m4a: 'audio/mp4',
+    mp3: 'audio/mpeg',
+    ogg: 'audio/ogg',
+    aac: 'audio/aac',
+  };
+
+  const MEDIA_MAX_BYTES = 6 * 1024 * 1024;
+  const MEDIA_FILENAME_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.(jpg|png|webp|gif|webm|m4a|mp3|ogg|aac)$/;
+
+  app.post(
+    '/api/media/upload',
+    express.raw({ type: () => true, limit: '7mb' }),
+    async (req: Request, res: Response) => {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller) {
+        res.status(401).json({ ok: false, error: 'يجب تسجيل الدخول لرفع الوسائط.' });
+        return;
+      }
+
+      const rawContentType = String(req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      const ext = MEDIA_MIME_TO_EXT[rawContentType];
+      if (!ext) {
+        res.status(400).json({ ok: false, error: 'نوع الملف غير مدعوم.' });
+        return;
+      }
+
+      const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (bodyBuf.length === 0 || bodyBuf.length > MEDIA_MAX_BYTES) {
+        res.status(400).json({ ok: false, error: 'حجم الملف غير صالح (الحد الأقصى 6 ميجابايت).' });
+        return;
+      }
+
+      const filename = `${crypto.randomUUID()}.${ext}`;
+      const targetPath = path.resolve(MEDIA_UPLOAD_DIR, filename);
+      if (!targetPath.startsWith(MEDIA_UPLOAD_DIR + path.sep)) {
+        res.status(400).json({ ok: false, error: 'مسار غير صالح.' });
+        return;
+      }
+
+      try {
+        await fs.promises.writeFile(targetPath, bodyBuf);
+        res.json({ ok: true, url: `/api/media/${filename}` });
+      } catch (err) {
+        console.error('Failed to save uploaded media:', err);
+        res.status(500).json({ ok: false, error: 'تعذر حفظ الملف على الخادم.' });
+      }
+    }
+  );
+
+  app.get('/api/media/:filename', async (req: Request, res: Response) => {
+    const filename = String(req.params.filename || '').trim();
+    if (!MEDIA_FILENAME_RE.test(filename)) {
+      res.status(404).end();
+      return;
+    }
+
+    const filePath = path.resolve(MEDIA_UPLOAD_DIR, filename);
+    if (!filePath.startsWith(MEDIA_UPLOAD_DIR + path.sep)) {
+      res.status(403).end();
+      return;
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+      if (!stat.isFile()) {
+        res.status(404).end();
+        return;
+      }
+    } catch {
+      res.status(404).end();
+      return;
+    }
+
+    const ext = filename.slice(filename.lastIndexOf('.') + 1);
+    const mimeType = MEDIA_EXT_TO_MIME[ext] || 'application/octet-stream';
+    const fileSize = stat.size;
+
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+      const [rawStart, rawEnd] = rangeHeader.replace(/^bytes=/, '').split('-');
+      const start = rawStart ? Number.parseInt(rawStart, 10) : 0;
+      const end = rawEnd ? Number.parseInt(rawEnd, 10) : fileSize - 1;
+      if (
+        !Number.isFinite(start) ||
+        !Number.isFinite(end) ||
+        start < 0 ||
+        end >= fileSize ||
+        start > end
+      ) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      fs.createReadStream(filePath, { start, end }).pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(fileSize));
+    fs.createReadStream(filePath).pipe(res);
+  });
+
+  const port = Number(process.env.PORT) || 3000;
+  const httpServer = http.createServer(app);
+  registerLiveKitRoutesAndProxy(app, httpServer);
+
+  // =========================================================================
   // VITE DEV MIDDLEWARE / PRODUCTION STATIC SERVING
   // =========================================================================
 
@@ -2115,8 +2260,7 @@ async function startServer() {
     });
   }
 
-  const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Lammatna server listening on http://0.0.0.0:${port}`);
   });
 }

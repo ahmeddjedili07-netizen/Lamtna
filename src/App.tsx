@@ -1,16 +1,14 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { linkWithPopup, onAuthStateChanged, sendEmailVerification, signOut, type User } from 'firebase/auth';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { linkWithPopup, onAuthStateChanged, sendEmailVerification, signOut, updateProfile as updateAuthProfile, type User } from 'firebase/auth';
 import {
-  Home,
-  Wallet,
-  Settings,
-  Sparkles,
-  Coins,
   ShieldCheck,
-  LogOut,
   Ban,
+  Radio,
+  Power,
+  Globe,
 } from 'lucide-react';
-import { INITIAL_STATE } from './data/assets';
+import { APP_IMAGES, INITIAL_STATE, LEGACY_PLAIN_ROOM_BG } from './data/assets';
+import { getCountryNameAr } from './data/countries';
 import { auth, googleProvider, testFirestoreConnection } from './lib/firebase';
 import {
   computeDiamondExchangeQuote,
@@ -21,27 +19,65 @@ import {
   isUserAdminEmail,
   resolveDisplayEmail,
   spendCoinsForGiftInFirestore,
+  subscribeUserInvoices,
   subscribeUserWallet,
   type DiamondExchangeMode,
   type FirestoreUserWallet,
 } from './lib/walletFirestore';
 import {
+  createDefaultAppPricingConfig,
+  createDefaultMonthEndBonusConfig,
+  createDefaultVipMonthEndBonusConfig,
+  subscribeAppPricingConfig,
+  subscribeMonthEndBonusConfig,
+  subscribeVipMonthEndBonusConfig,
+  type AppPricingConfig,
+  type MonthEndBonusConfig,
+  type VipMonthEndBonusConfig,
+} from './lib/pricingConfig';
+import {
   blockUserInFirestore,
+  buildDmThreadId,
   checkIsDelegatedAdmin,
+  checkIsUserBannedInRoom,
   createRealRoom,
+  ensurePersonalRoomInFirestore,
+  fetchUserSocialGraph,
+  joinRoomSessionInFirestore,
+  leaveRoomSessionInFirestore,
   mapPublicProfileToSocialUser,
   mapVoiceRoomDocToSummary,
+  markDmThreadReadInFirestore,
+  markNotificationReadInFirestore,
+  resolveEffectivePublicPhotoUrl,
+  sendDirectMessageInFirestore,
   subscribeAgencyConfig,
+  subscribeDmMessages,
+  subscribeMyDmThreads,
+  subscribeMyNotifications,
+  subscribeMyProfileVisitors,
+  subscribeMySocialGraph,
+  subscribeOwnPublicProfile,
   subscribePublicProfiles,
   subscribeRooms,
   subscribeUserRelations,
+  syncEquippedLoadoutToFirestore,
   toggleFollowInFirestore,
   unblockUserInFirestore,
   updateOwnProfileInFirestore,
   updateRoomSettingsInFirestore,
+  type FirestoreDmMessage,
+  type FirestoreDmThread,
+  type ProfileVisitDoc,
   type PublicProfileDoc,
+  type SocialGraphSnapshot,
+  type SystemNotificationDoc,
   type VoiceRoomDoc,
 } from './lib/appFirestore';
+import {
+  uploadUserImageToStorage,
+  uploadVoiceBlobToStorage,
+} from './services/userMediaUpload';
 import {
   executeCoinToVipConversion,
   executeVipMaintenance,
@@ -50,6 +86,7 @@ import {
 } from './utils/vipEngine';
 import type {
   AppState,
+  ChatThread,
   CountryCode,
   NavTab,
   RoomSettingsState,
@@ -60,9 +97,17 @@ import type {
   VipLevelNumber,
   VipPrivacySettings,
 } from './types/app';
-import { BottomNavRoyalIcon, VipMiniBadge } from './components/LuxuryAssets';
+import { RoyalImage } from './components/AvatarWithFrame';
+import { BottomNavRoyalIcon } from './components/LuxuryAssets';
 import { ToastBanner } from './components/Toast';
+import { OfflineIndicator } from './components/PWAInstallButton';
+import {
+  AppPermissionsModal,
+  hasCompletedAppPermissions,
+} from './components/AppPermissionsModal';
 import { AuthScreen } from './screens/AuthScreen';
+import { OnboardingScreen } from './screens/OnboardingScreen';
+import { OfficialWebsiteScreen } from './screens/OfficialWebsiteScreen';
 import { OwnerAdminScreen } from './screens/OwnerAdminScreen';
 import { OwnerManagementPanel } from './screens/OwnerManagementPanel';
 import { ProfileHubScreen } from './screens/ProfileHubScreen';
@@ -76,13 +121,20 @@ import { SvipClubScreen } from './screens/SvipClubScreen';
 import { VipCenterScreen } from './screens/VipCenterScreen';
 import { RechargeAgencyScreen } from './screens/RechargeAgencyScreen';
 import { RechargeAgencyAdminScreen } from './screens/RechargeAgencyAdminScreen';
-import { fetchAgencyStatus, syncUnifiedWalletSpend } from './utils/rechargeAgencyApi';
-import { generateRequestId } from './utils/rechargeAgencyMath';
+import {
+  ensureOwnerRechargeAgencyInFirestore,
+  subscribeMyRechargeAgencyDoc,
+} from './lib/rechargeAgencyFirestore';
+import type { RechargeAgencyAccount } from './types/rechargeAgency';
+import { startGlobalAppPreSync } from './services/wessalStorage';
 import {
   getEquippedStoreLoadout,
+  loadUserStoreInventory,
   type EquippedStoreLoadout,
+  type OwnedStoreAsset,
 } from './utils/storeInventory';
 import { VoiceRoomScreen } from './screens/VoiceRoomScreen';
+import { MyBagScreen } from './screens/MyBagScreen';
 import {
   DirectChatScreen,
   MessagesScreen,
@@ -110,6 +162,9 @@ type PersistedRoomPrefs = Partial<
     | 'micLayout'
     | 'micAppearance'
     | 'roomCover'
+    | 'roomCoverExpiresAt'
+    | 'roomBackground'
+    | 'roomBackgroundExpiresAt'
     | 'roomName'
     | 'roomTopic'
     | 'roomTopicDesc'
@@ -144,7 +199,45 @@ function writeSavedRoomPrefs(roomId: string, patch: PersistedRoomPrefs): void {
   }
 }
 
+function isWebsiteUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  const path = window.location.pathname || '/';
+  const params = new URLSearchParams(window.location.search);
+  return /^\/(download|site|website)(\/|$)/i.test(path) || params.get('site') === '1' || params.get('download') === '1';
+}
+
+const MobilePhoneShell: React.FC<{
+  children: React.ReactNode;
+  onOpenWebsite?: () => void;
+}> = ({ children, onOpenWebsite }) => (
+  <div
+    dir="rtl"
+    className="min-h-[100dvh] w-full bg-[#06020C] sm:bg-[radial-gradient(ellipse_at_top,#1B0933_0%,#090312_55%,#040108_100%)] sm:flex sm:items-center sm:justify-center sm:py-3 relative"
+  >
+    {/* Subtle desktop-only shortcut to Official Website / Android Download */}
+    {onOpenWebsite && (
+      <button
+        type="button"
+        onClick={onOpenWebsite}
+        className="hidden lg:inline-flex items-center gap-2 fixed top-4 left-4 z-50 h-10 px-4 rounded-2xl bg-[#19092C]/90 hover:bg-[#240D3F] border border-[#FFD700]/35 text-xs font-extrabold text-[#FFE066] shadow-xl backdrop-blur-md transition-colors cursor-pointer"
+      >
+        <Globe className="w-4 h-4" />
+        <span>الموقع الرسمي وتحميل أندرويد</span>
+      </button>
+    )}
+
+    <div
+      id="lamtna-mobile-shell"
+      className="relative w-full min-h-[100dvh] sm:min-h-0 sm:max-w-[430px] sm:h-[min(100dvh-24px,932px)] sm:rounded-[34px] sm:border sm:border-white/15 sm:shadow-[0_28px_90px_rgba(0,0,0,0.85)] overflow-y-auto overflow-x-hidden bg-[#0B0614] [transform:translate3d(0,0,0)]"
+    >
+      <OfflineIndicator />
+      {children}
+    </div>
+  </div>
+);
+
 export default function App() {
+  const [isWebsiteMode, setIsWebsiteMode] = useState<boolean>(() => isWebsiteUrl());
   const [state, setState] = useState<AppState>(() => {
     const allPrefs = typeof window !== 'undefined' ? readAllSavedRoomPrefs() : {};
     const lastDefault = allPrefs.__default__;
@@ -160,14 +253,53 @@ export default function App() {
   const [history, setHistory] = useState<ScreenRoute[]>([{ name: 'tabs', tab: 'profile' }]);
   const [toast, setToast] = useState<string | null>(null);
 
+  useEffect(() => {
+    const onPopState = () => setIsWebsiteMode(isWebsiteUrl());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const openOfficialWebsite = useCallback(() => {
+    if (typeof window !== 'undefined' && !/^\/download/i.test(window.location.pathname)) {
+      window.history.pushState({}, '', '/download');
+    }
+    setIsWebsiteMode(true);
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }, []);
+
+  const enterMobileApp = useCallback(() => {
+    if (typeof window !== 'undefined' && isWebsiteUrl()) {
+      window.history.pushState({}, '', '/');
+    }
+    setIsWebsiteMode(false);
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }, []);
+
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [firestoreWallet, setFirestoreWallet] = useState<FirestoreUserWallet | null>(null);
   const [isDelegatedAdmin, setIsDelegatedAdmin] = useState(false);
+  const [permissionsModalDismissed, setPermissionsModalDismissed] = useState(false);
+
+  useEffect(() => {
+    setPermissionsModalDismissed(false);
+  }, [firebaseUser?.uid]);
 
   const [liveRooms, setLiveRooms] = useState<VoiceRoomDoc[]>([]);
   const [publicProfiles, setPublicProfiles] = useState<PublicProfileDoc[]>([]);
+  const [myOwnPublicProfileDoc, setMyOwnPublicProfileDoc] = useState<PublicProfileDoc | null>(null);
   const [followIds, setFollowIds] = useState<string[]>([]);
+  const [socialGraph, setSocialGraph] = useState<SocialGraphSnapshot>({
+    followingIds: [],
+    followerIds: [],
+    friendIds: [],
+  });
+  const [dmThreadsDocs, setDmThreadsDocs] = useState<FirestoreDmThread[]>([]);
+  const [activeThreadMessages, setActiveThreadMessages] = useState<FirestoreDmMessage[]>([]);
+  const [activeChatPeerDraft, setActiveChatPeerDraft] = useState<SocialUser | null>(null);
+  const [myNotifications, setMyNotifications] = useState<SystemNotificationDoc[]>([]);
+  const [myVisitors, setMyVisitors] = useState<ProfileVisitDoc[]>([]);
+  const [otherUserListGraph, setOtherUserListGraph] = useState<SocialGraphSnapshot | null>(null);
   const [blockDocs, setBlockDocs] = useState<
     { targetUid: string; displayName: string; country?: string }[]
   >([]);
@@ -175,11 +307,31 @@ export default function App() {
     frame: null,
     entry: null,
     wave: null,
+    bubble: null,
+    banner: null,
+    profileCard: null,
   });
+  const [appPricingConfig, setAppPricingConfig] = useState<AppPricingConfig>(() =>
+    createDefaultAppPricingConfig()
+  );
+  const [monthEndBonusConfig, setMonthEndBonusConfig] = useState<MonthEndBonusConfig>(() =>
+    createDefaultMonthEndBonusConfig()
+  );
+  const [vipMonthEndBonusConfig, setVipMonthEndBonusConfig] = useState<VipMonthEndBonusConfig>(() =>
+    createDefaultVipMonthEndBonusConfig()
+  );
+  const [earnedMonthlyBonusCoins, setEarnedMonthlyBonusCoins] = useState(0);
+  const [earnedMonthlyBonusVipPoints, setEarnedMonthlyBonusVipPoints] = useState(0);
+  const [minimizedRoom, setMinimizedRoom] = useState<RoomSummary | null>(null);
+  const [joinedRoomId, setJoinedRoomId] = useState<string | null>(null);
+  const [myRechargeAgency, setMyRechargeAgency] = useState<RechargeAgencyAccount | null>(null);
+  const myRechargeAgencyRef = useRef<RechargeAgencyAccount | null>(null);
+  const ownerAgencyEnsuredUidRef = useRef<string | null>(null);
 
   const currentRoute = history[history.length - 1];
   const isOwnerEmail = isUserAdminEmail(firebaseUser, firestoreWallet);
   const isOwnerOrAdmin = isOwnerEmail || isDelegatedAdmin;
+  const hasActiveRechargeAgency = Boolean(myRechargeAgency && myRechargeAgency.status === 'active');
   const displayUserEmail = resolveDisplayEmail(firebaseUser, firestoreWallet);
   const isLegacySession = isLegacySyntheticEmail(firebaseUser?.email);
   const needsOwnerEmailVerification = !isOwnerEmail && isUnverifiedOwnerEmail(firebaseUser);
@@ -205,15 +357,48 @@ export default function App() {
         }
         const delegated = await checkIsDelegatedAdmin(user.uid);
         setIsDelegatedAdmin(delegated);
-        setEquippedLoadout(getEquippedStoreLoadout(user.uid));
+        const eq = getEquippedStoreLoadout(user.uid);
+        setEquippedLoadout(eq);
+        const inv = loadUserStoreInventory(user.uid);
+        const items = Object.values(inv.items);
+        const ownedFramesCount = items.filter((i) => i.sectionId === 'frames').length;
+        const ownedVehiclesCount = items.filter((i) => i.sectionId === 'entries').length;
+        // Only push local loadout to Firestore if this device actually has equipped items
+        // (never overwrite saved Firestore frames/waves with an empty fresh-device localStorage!)
+        if (eq.frame || eq.entry || eq.wave || eq.bubble || eq.banner) {
+          void syncEquippedLoadoutToFirestore(user.uid, eq, {
+            ownedFramesCount,
+            ownedVehiclesCount,
+          });
+        }
       } else {
         setFirestoreWallet(null);
         setIsDelegatedAdmin(false);
-        setEquippedLoadout({ frame: null, entry: null, wave: null });
+        setEquippedLoadout({
+          frame: null,
+          entry: null,
+          wave: null,
+          bubble: null,
+          banner: null,
+          profileCard: null,
+        });
         setLiveRooms([]);
         setPublicProfiles([]);
+        setMyOwnPublicProfileDoc(null);
         setFollowIds([]);
+        setSocialGraph({ followingIds: [], followerIds: [], friendIds: [] });
+        setDmThreadsDocs([]);
+        setActiveThreadMessages([]);
+        setActiveChatPeerDraft(null);
+        setMyNotifications([]);
+        setMyVisitors([]);
+        setOtherUserListGraph(null);
         setBlockDocs([]);
+        setMinimizedRoom(null);
+        setJoinedRoomId(null);
+        setMyRechargeAgency(null);
+        myRechargeAgencyRef.current = null;
+        ownerAgencyEnsuredUidRef.current = null;
         setState(INITIAL_STATE);
         setHistory([{ name: 'tabs', tab: 'profile' }]);
       }
@@ -229,9 +414,16 @@ export default function App() {
     const unsubWallet = subscribeUserWallet(uid, (wallet) => {
       setFirestoreWallet(wallet);
       if (wallet) {
+        const activeAgency = myRechargeAgencyRef.current;
+        const resolvedCoins =
+          activeAgency && activeAgency.status === 'active'
+            ? wallet.coins === 0 && activeAgency.coinBalance > 0
+              ? activeAgency.coinBalance
+              : wallet.coins
+            : wallet.coins;
         setState((prev) => ({
           ...prev,
-          coins: wallet.coins,
+          coins: resolvedCoins,
           diamonds: wallet.diamonds,
           vipSystem: {
             ...prev.vipSystem,
@@ -244,19 +436,32 @@ export default function App() {
             accountId: wallet.accountId || prev.profile.accountId,
             name: wallet.displayName || prev.profile.name,
             country: (wallet.country as CountryCode) || prev.profile.country,
+            countryName: getCountryNameAr((wallet.country as CountryCode) || prev.profile.country),
+            gender: wallet.gender || prev.profile.gender,
+            age: typeof wallet.age === 'number' && wallet.age >= 13 ? wallet.age : prev.profile.age,
             bio: wallet.bio ?? prev.profile.bio,
-            avatar: firebaseUser.photoURL || prev.profile.avatar,
+            avatar: prev.profile.avatar || firebaseUser.photoURL || '',
             vipTier: wallet.vipTier,
           },
         }));
       }
     });
 
+    const unsubMyRechargeAgency = subscribeMyRechargeAgencyDoc(uid, (agency) => {
+      myRechargeAgencyRef.current = agency;
+      setMyRechargeAgency(agency);
+    });
+
     const unsubRooms = subscribeRooms(setLiveRooms);
+    const unsubMyPublicProfile = subscribeOwnPublicProfile(uid, setMyOwnPublicProfileDoc);
     const unsubProfiles = subscribePublicProfiles(setPublicProfiles);
     const unsubFollows = subscribeUserRelations(uid, 'follows', (items) => {
       setFollowIds(items.map((i) => i.targetUid));
     });
+    const unsubSocial = subscribeMySocialGraph(uid, setSocialGraph);
+    const unsubDmThreads = subscribeMyDmThreads(uid, setDmThreadsDocs);
+    const unsubNotifs = subscribeMyNotifications(uid, setMyNotifications);
+    const unsubVisitors = subscribeMyProfileVisitors(uid, setMyVisitors);
     const unsubBlocks = subscribeUserRelations(uid, 'blocks', setBlockDocs);
     const unsubAgency = subscribeAgencyConfig((cfg) => {
       if (!cfg) return;
@@ -270,35 +475,383 @@ export default function App() {
       }));
     });
 
+    const unsubPricing = subscribeAppPricingConfig(setAppPricingConfig);
+    const unsubMonthEnd = subscribeMonthEndBonusConfig(setMonthEndBonusConfig);
+    const unsubVipMonthEnd = subscribeVipMonthEndBonusConfig(setVipMonthEndBonusConfig);
+    const unsubInvoices = subscribeUserInvoices(uid, (invs) => {
+      const now = new Date();
+      let totalCoins = 0;
+      let totalVip = 0;
+      for (const inv of invs) {
+        if (inv.status !== 'completed') continue;
+        const dt = inv.createdAt?.toDate?.();
+        if (!dt || dt.getMonth() !== now.getMonth() || dt.getFullYear() !== now.getFullYear()) continue;
+        if (inv.title?.includes('عرض نهاية الشهر')) {
+          totalCoins += Math.max(0, Number(inv.deltaCoins ?? 0));
+        }
+        if (inv.title?.includes('نقاط VIP نهاية الشهر')) {
+          totalVip += Math.max(0, Number(inv.deltaVipPoints ?? 0));
+        }
+      }
+      setEarnedMonthlyBonusCoins(totalCoins);
+      setEarnedMonthlyBonusVipPoints(totalVip);
+    });
+
     return () => {
       unsubWallet();
+      unsubMyRechargeAgency();
       unsubRooms();
+      unsubMyPublicProfile();
       unsubProfiles();
       unsubFollows();
+      unsubSocial();
+      unsubDmThreads();
+      unsubNotifs();
+      unsubVisitors();
       unsubBlocks();
       unsubAgency();
+      unsubPricing();
+      unsubMonthEnd();
+      unsubVipMonthEnd();
+      unsubInvoices();
     };
   }, [firebaseUser]);
 
-  // Derived real rooms & social users from Firestore
+  // Keep non-owner active Recharge Agency coin balance synchronized 1:1 with Wallet / Gift Box / Store
+  useEffect(() => {
+    if (isOwnerEmail) return;
+    if (myRechargeAgency && myRechargeAgency.status === 'active') {
+      setState((prev) =>
+        prev.coins === myRechargeAgency.coinBalance
+          ? prev
+          : { ...prev, coins: myRechargeAgency.coinBalance },
+      );
+    }
+  }, [myRechargeAgency, isOwnerEmail]);
+
+  // Permanently auto-persist an active Level 7 Recharge Agency in Firestore for both official owner accounts
+  useEffect(() => {
+    if (!firebaseUser || !isOwnerEmail) return;
+    if (ownerAgencyEnsuredUidRef.current === firebaseUser.uid) return;
+    ownerAgencyEnsuredUidRef.current = firebaseUser.uid;
+    void ensureOwnerRechargeAgencyInFirestore({
+      uid: firebaseUser.uid,
+      accountId: firestoreWallet?.accountId,
+      ownerName: firestoreWallet?.displayName || firebaseUser.displayName || 'مالك المنصة',
+    });
+  }, [firebaseUser, isOwnerEmail, firestoreWallet?.accountId, firestoreWallet?.displayName]);
+
+  // Real-time messages subscription for active Direct Chat thread
+  const activeDmThreadId = currentRoute.name === 'directChat' ? currentRoute.threadId : null;
+  useEffect(() => {
+    if (!activeDmThreadId || !firebaseUser) {
+      setActiveThreadMessages([]);
+      return;
+    }
+    void markDmThreadReadInFirestore(activeDmThreadId, firebaseUser.uid);
+    return subscribeDmMessages(activeDmThreadId, (msgs) => {
+      setActiveThreadMessages(msgs);
+      void markDmThreadReadInFirestore(activeDmThreadId, firebaseUser.uid);
+    });
+  }, [activeDmThreadId, firebaseUser]);
+
+  // Fetch another user's real social graph when opening their followers/following/friends list
+  const userListTargetId =
+    currentRoute.name === 'userList' &&
+    currentRoute.userId &&
+    currentRoute.userId !== firebaseUser?.uid
+      ? currentRoute.userId
+      : null;
+  useEffect(() => {
+    if (!userListTargetId) {
+      setOtherUserListGraph(null);
+      return;
+    }
+    let cancelled = false;
+    fetchUserSocialGraph(userListTargetId).then((g) => {
+      if (!cancelled) setOtherUserListGraph(g);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [userListTargetId]);
+
+  // Derived real rooms deduplicated strictly 1 per host (always preferring canonical /rooms/{hostId})
+  const allSearchableRooms: RoomSummary[] = useMemo(() => {
+    const byHost = new Map<string, VoiceRoomDoc>();
+    for (const r of liveRooms) {
+      const key = r.hostId || r.id;
+      const existing = byHost.get(key);
+      if (!existing) {
+        byHost.set(key, r);
+        continue;
+      }
+      const existingIsCanonical = existing.id === existing.hostId;
+      const nextIsCanonical = r.id === r.hostId;
+      if (nextIsCanonical && !existingIsCanonical) {
+        byHost.set(key, r);
+        continue;
+      }
+      if (existingIsCanonical && !nextIsCanonical) {
+        continue;
+      }
+      const existingListeners = Number(existing.listeners ?? 0);
+      const nextListeners = Number(r.listeners ?? 0);
+      const existingMs = existing.updatedAt?.toMillis?.() ?? 0;
+      const nextMs = r.updatedAt?.toMillis?.() ?? 0;
+      if (nextListeners > existingListeners || (nextListeners === existingListeners && nextMs > existingMs)) {
+        byHost.set(key, r);
+      }
+    }
+    const hostCountryByUid = new Map<string, string>();
+    for (const p of publicProfiles) {
+      if (p.uid && p.country) {
+        hostCountryByUid.set(p.uid, p.country);
+      }
+    }
+    return Array.from(byHost.values())
+      .sort((a, b) => Number(b.listeners ?? 0) - Number(a.listeners ?? 0))
+      .map((r, i) => {
+        const hostCountry = hostCountryByUid.get(r.hostId || r.id) as CountryCode | undefined;
+        return mapVoiceRoomDocToSummary(
+          hostCountry ? { ...r, country: hostCountry } : r,
+          i,
+        );
+      });
+  }, [liveRooms, publicProfiles]);
+
+  // Active rooms displayed on Discovery (hide 0-listener rooms, 1 canonical room per host)
   const mappedRooms: RoomSummary[] = useMemo(
-    () => liveRooms.map((r, i) => mapVoiceRoomDocToSummary(r, i)),
-    [liveRooms]
+    () =>
+      allSearchableRooms
+        .filter((r) => r.listeners > 0)
+        .map((r, i) => ({
+          ...r,
+          rank: i === 0 ? 1 : i === 1 ? 2 : i === 2 ? 3 : undefined,
+        })),
+    [allSearchableRooms]
   );
 
-  const followSet = useMemo(() => new Set(followIds), [followIds]);
+  // One-time automatic migration: clean up any legacy duplicate room-* docs owned by this user & backfill unique roomNumber
+  const personalRoomMigrationRef = useRef<string>('');
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const myRooms = liveRooms.filter((r) => r.hostId === firebaseUser.uid || r.id === firebaseUser.uid);
+    if (myRooms.length === 0) return;
+    const hasLegacyDuplicate = myRooms.some((r) => r.id !== firebaseUser.uid);
+    const canonicalDoc = myRooms.find((r) => r.id === firebaseUser.uid);
+    const needsRoomNumber = !canonicalDoc || !canonicalDoc.roomNumber;
+    if (!hasLegacyDuplicate && !needsRoomNumber) return;
+    const migrationKey = `${firebaseUser.uid}:${hasLegacyDuplicate ? 'dup' : 'ok'}:${canonicalDoc?.roomNumber || 'none'}`;
+    if (personalRoomMigrationRef.current === migrationKey) return;
+    personalRoomMigrationRef.current = migrationKey;
+    const savedOwnPrefs = readAllSavedRoomPrefs()[firebaseUser.uid];
+    void ensurePersonalRoomInFirestore(firebaseUser.uid, {
+      uid: firebaseUser.uid,
+      name: firestoreWallet?.displayName || firebaseUser.displayName || 'مستخدم',
+      accountId: firestoreWallet?.accountId,
+      country: firestoreWallet?.country || 'DZ',
+      title: canonicalDoc?.title || savedOwnPrefs?.roomName || myRooms[0]?.title,
+      coverUrl: canonicalDoc?.coverUrl || savedOwnPrefs?.roomCover || state.customRoomCovers[firebaseUser.uid],
+    });
+  }, [firebaseUser, liveRooms, firestoreWallet?.displayName, firestoreWallet?.accountId, firestoreWallet?.country, state.customRoomCovers]);
+
+  const followSet = useMemo(
+    () => new Set([...followIds, ...socialGraph.followingIds]),
+    [followIds, socialGraph.followingIds]
+  );
+
+  const searchableUsers: SocialUser[] = useMemo(
+    () => publicProfiles.map((p) => mapPublicProfileToSocialUser(p, followSet)),
+    [publicProfiles, followSet]
+  );
 
   const directoryUsers: SocialUser[] = useMemo(
-    () =>
-      publicProfiles
-        .filter((p) => p.uid !== firebaseUser?.uid)
-        .map((p) => mapPublicProfileToSocialUser(p, followSet)),
-    [publicProfiles, followSet, firebaseUser]
+    () => searchableUsers.filter((u) => u.id !== firebaseUser?.uid),
+    [searchableUsers, firebaseUser]
   );
+
+  const myPublicProfileDoc = useMemo(
+    () =>
+      myOwnPublicProfileDoc ??
+      (firebaseUser ? publicProfiles.find((p) => p.uid === firebaseUser.uid) ?? null : null),
+    [myOwnPublicProfileDoc, publicProfiles, firebaseUser]
+  );
+
+  // Hydrate equipped frames/waves/entries/bubbles/banners from Firestore across sessions & devices
+  const lastRemoteLoadoutRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    if (!firebaseUser || !myPublicProfileDoc) return;
+    const makeRemoteAsset = (
+      url: string,
+      kind: 'svga' | 'video' | 'image' | undefined,
+      slot: 'frame' | 'wave' | 'entry' | 'bubble' | 'banner',
+      sectionId: OwnedStoreAsset['sectionId'],
+      sectionLabel: string,
+    ): OwnedStoreAsset => ({
+      fullPath: `firestore:${slot}:${url}`,
+      name: sectionLabel,
+      url,
+      kind: kind === 'svga' || kind === 'video' ? kind : 'image',
+      sectionId,
+      sectionLabel,
+      priceCoins: 0,
+      durationDays: 30,
+      purchasedAt: Date.now(),
+      expiresAt: 0,
+      permanent: true,
+      source: 'store',
+      bagSlot: slot,
+    });
+
+    const remoteUrls = {
+      frame: myPublicProfileDoc.equippedFrameUrl || '',
+      wave: myPublicProfileDoc.equippedWaveUrl || '',
+      entry: myPublicProfileDoc.equippedEntryUrl || '',
+      bubble: myPublicProfileDoc.equippedBubbleUrl || '',
+      banner: myPublicProfileDoc.equippedBannerUrl || '',
+    };
+    const prevRemote = lastRemoteLoadoutRef.current;
+
+    setEquippedLoadout((prev) => {
+      let changed = false;
+      const next: EquippedStoreLoadout = { ...prev };
+
+      const syncSlot = (
+        slot: 'frame' | 'wave' | 'entry' | 'bubble' | 'banner',
+        url: string,
+        kind: 'svga' | 'video' | 'image' | undefined,
+        sectionId: OwnedStoreAsset['sectionId'],
+        label: string,
+      ) => {
+        const hadRemoteBefore = Object.prototype.hasOwnProperty.call(prevRemote, slot);
+        const remoteChanged = hadRemoteBefore && prevRemote[slot] !== url;
+        if (url) {
+          if (!prev[slot] || (remoteChanged && prev[slot]?.url !== url)) {
+            next[slot] = makeRemoteAsset(url, kind, slot, sectionId, label);
+            changed = true;
+          }
+        } else if (remoteChanged && prev[slot]) {
+          next[slot] = null;
+          changed = true;
+        }
+      };
+
+      syncSlot('frame', remoteUrls.frame, myPublicProfileDoc.equippedFrameKind, 'frames', 'إطار رمزي');
+      syncSlot('wave', remoteUrls.wave, myPublicProfileDoc.equippedWaveKind, 'waves', 'موجة صوت');
+      syncSlot('entry', remoteUrls.entry, myPublicProfileDoc.equippedEntryKind, 'entries', 'دخولية غرفة');
+      syncSlot('bubble', remoteUrls.bubble, myPublicProfileDoc.equippedBubbleKind, 'bundles', 'فقاعة دردشة');
+      syncSlot('banner', remoteUrls.banner, myPublicProfileDoc.equippedBannerKind, 'banners', 'بانر دخول');
+
+      return changed ? next : prev;
+    });
+
+    lastRemoteLoadoutRef.current = remoteUrls;
+  }, [
+    firebaseUser,
+    myPublicProfileDoc?.equippedFrameUrl,
+    myPublicProfileDoc?.equippedFrameKind,
+    myPublicProfileDoc?.equippedWaveUrl,
+    myPublicProfileDoc?.equippedWaveKind,
+    myPublicProfileDoc?.equippedEntryUrl,
+    myPublicProfileDoc?.equippedEntryKind,
+    myPublicProfileDoc?.equippedBubbleUrl,
+    myPublicProfileDoc?.equippedBubbleKind,
+    myPublicProfileDoc?.equippedBannerUrl,
+    myPublicProfileDoc?.equippedBannerKind,
+  ]);
 
   const followingUsers = useMemo(
     () => directoryUsers.filter((u) => followSet.has(u.id)),
     [directoryUsers, followSet]
+  );
+
+  const followerUsers = useMemo(
+    () => {
+      const fSet = new Set(socialGraph.followerIds);
+      return directoryUsers.filter((u) => fSet.has(u.id));
+    },
+    [directoryUsers, socialGraph.followerIds]
+  );
+
+  const friendUsers = useMemo(
+    () => {
+      const frSet = new Set(socialGraph.friendIds);
+      return directoryUsers.filter((u) => frSet.has(u.id));
+    },
+    [directoryUsers, socialGraph.friendIds]
+  );
+
+  const visitorUsers: SocialUser[] = useMemo(
+    () =>
+      myVisitors.map((v) => {
+        const matched = searchableUsers.find((u) => u.id === v.visitorUid);
+        const dt = v.visitedAt?.toDate?.();
+        const tsLabel = dt
+          ? `${String(dt.getMonth() + 1).padStart(2, '0')}/${String(dt.getDate()).padStart(2, '0')} ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`
+          : 'الآن';
+        return {
+          id: v.visitorUid,
+          accountId: matched?.accountId || v.visitorAccountId,
+          name: matched?.name || v.visitorName || 'زائر',
+          bio: matched?.bio || '',
+          gender: matched?.gender || 'male',
+          age: matched?.age || 0,
+          country: (matched?.country || v.visitorCountry || 'DZ') as CountryCode,
+          vipTier: matched?.vipTier ?? v.visitorVipTier ?? 0,
+          charmLevel: matched?.charmLevel ?? 1,
+          wealthLevel: matched?.wealthLevel ?? 1,
+          isFollowing: followSet.has(v.visitorUid),
+          initials: ((matched?.name || v.visitorName || 'ز')[0] || 'ز').toUpperCase(),
+          hue: matched?.hue || 'from-purple-500 to-indigo-900',
+          avatarSrc: matched?.avatarSrc || v.visitorAvatar,
+          frameUrl: matched?.frameUrl || v.visitorFrameUrl,
+          frameKind: matched?.frameKind || v.visitorFrameKind,
+          visitedAt: tsLabel,
+          visitedAtMs: v.visitedAt?.toMillis?.() ?? Date.now(),
+        };
+      }),
+    [myVisitors, searchableUsers, followSet]
+  );
+
+  const liveDmThreads: ChatThread[] = useMemo(() => {
+    const myUid = firebaseUser?.uid;
+    if (!myUid) return [];
+    return dmThreadsDocs.map((t) => {
+      const iAmA = t.participantA === myUid;
+      const peerUid = iAmA ? t.participantB : t.participantA;
+      const matched = searchableUsers.find((u) => u.id === peerUid);
+      const rawName = matched?.name || (iAmA ? t.nameB : t.nameA) || 'مستخدم';
+      const avatarSrc = matched?.avatarSrc || (iAmA ? t.avatarB : t.avatarA);
+      const vipTier = matched?.vipTier ?? (iAmA ? t.vipB : t.vipA) ?? 0;
+      const peerFrameUrl = matched?.frameUrl || (iAmA ? t.frameUrlB : t.frameUrlA);
+      const peerFrameKind = matched?.frameKind;
+      const unread = iAmA ? Number(t.unreadA ?? 0) : Number(t.unreadB ?? 0);
+      const dt = t.lastMessageAt?.toDate?.() ?? t.updatedAt?.toDate?.();
+      const time = dt
+        ? `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`
+        : '';
+      return {
+        id: t.threadId,
+        peerUid,
+        peerFrameUrl,
+        peerFrameKind,
+        name: rawName,
+        time,
+        preview: t.lastMessage || 'ابدأ المحادثة الآن',
+        unread,
+        vipTier,
+        initials: (rawName[0] || 'م').toUpperCase(),
+        hue: matched?.hue || 'from-purple-500 to-indigo-900',
+        avatarSrc,
+        messages: [],
+      };
+    });
+  }, [dmThreadsDocs, firebaseUser?.uid, searchableUsers]);
+
+  const unreadNotificationsCount = useMemo(
+    () => myNotifications.filter((n) => !n.read).length,
+    [myNotifications]
   );
 
   const blacklistUsers: SocialUser[] = useMemo(
@@ -318,37 +871,133 @@ export default function App() {
     [blockDocs]
   );
 
-  const liveProfile: UserProfile = useMemo(
-    () => ({
+  const myStoreCounts = useMemo(() => {
+    if (!firebaseUser) return { frames: 0, vehicles: 0 };
+    const inv = loadUserStoreInventory(firebaseUser.uid);
+    const items = Object.values(inv.items);
+    return {
+      frames: items.filter((i) => i.sectionId === 'frames').length,
+      vehicles: items.filter((i) => i.sectionId === 'entries').length,
+    };
+  }, [firebaseUser, equippedLoadout]);
+
+  const liveProfile: UserProfile = useMemo(() => {
+    const toKind = (k?: string): 'svga' | 'video' | 'image' | undefined =>
+      k === 'svga' || k === 'video' || k === 'image' ? k : undefined;
+    const resolvedFrameKind =
+      toKind(equippedLoadout.frame?.kind) || myPublicProfileDoc?.equippedFrameKind;
+    const resolvedWaveKind =
+      toKind(equippedLoadout.wave?.kind) || myPublicProfileDoc?.equippedWaveKind;
+    const resolvedBubbleKind =
+      toKind(equippedLoadout.bubble?.kind) || myPublicProfileDoc?.equippedBubbleKind;
+    const resolvedBannerKind =
+      toKind(equippedLoadout.banner?.kind) || myPublicProfileDoc?.equippedBannerKind;
+    const freeMinVip = appPricingConfig.animatedAvatar?.freeMinVipTier ?? 7;
+    const effectiveAvatar =
+      resolveEffectivePublicPhotoUrl(myPublicProfileDoc, Date.now(), freeMinVip) ||
+      state.profile.avatar ||
+      '';
+    const resolvedFrameUrl =
+      equippedLoadout.frame?.url || myPublicProfileDoc?.equippedFrameUrl || undefined;
+    const resolvedWaveUrl =
+      equippedLoadout.wave?.url || myPublicProfileDoc?.equippedWaveUrl || undefined;
+    const resolvedBubbleUrl =
+      equippedLoadout.bubble?.url || myPublicProfileDoc?.equippedBubbleUrl || undefined;
+    const resolvedBannerUrl =
+      equippedLoadout.banner?.url || myPublicProfileDoc?.equippedBannerUrl || undefined;
+    const resolvedCountry = ((myPublicProfileDoc?.country ||
+      firestoreWallet?.country ||
+      state.profile.country ||
+      'DZ') as CountryCode);
+    const resolvedGender =
+      myPublicProfileDoc?.gender || firestoreWallet?.gender || state.profile.gender;
+    const resolvedAge =
+      typeof myPublicProfileDoc?.age === 'number' && myPublicProfileDoc.age >= 13
+        ? myPublicProfileDoc.age
+        : typeof firestoreWallet?.age === 'number' && firestoreWallet.age >= 13
+          ? firestoreWallet.age
+          : state.profile.age;
+    return {
       ...state.profile,
-      followingCount: followingUsers.length,
-    }),
-    [state.profile, followingUsers.length]
-  );
+      name: myPublicProfileDoc?.displayName || state.profile.name,
+      bio: myPublicProfileDoc?.bio ?? state.profile.bio,
+      country: resolvedCountry,
+      countryName: getCountryNameAr(resolvedCountry),
+      gender: resolvedGender,
+      age: resolvedAge,
+      vipTier: Math.max(state.profile.vipTier || 0, myPublicProfileDoc?.vipTier || 0),
+      avatar: effectiveAvatar,
+      previousStaticAvatar:
+        myPublicProfileDoc?.previousStaticPhotoURL ?? state.profile.previousStaticAvatar,
+      animatedAvatarExpiresAt:
+        myPublicProfileDoc?.animatedAvatarExpiresAt ?? state.profile.animatedAvatarExpiresAt,
+      animatedAvatarIsGif:
+        myPublicProfileDoc?.animatedAvatarIsGif ?? state.profile.animatedAvatarIsGif,
+      cover: myPublicProfileDoc?.coverUrl || state.profile.cover || '',
+      frameUrl: resolvedFrameUrl,
+      frameKind: resolvedFrameUrl ? resolvedFrameKind : undefined,
+      waveUrl: resolvedWaveUrl,
+      waveKind: resolvedWaveUrl ? resolvedWaveKind : undefined,
+      bubbleUrl: resolvedBubbleUrl,
+      bubbleKind: resolvedBubbleUrl ? resolvedBubbleKind : undefined,
+      bannerUrl: resolvedBannerUrl,
+      bannerKind: resolvedBannerUrl ? resolvedBannerKind : undefined,
+      ownedFramesCount: myStoreCounts.frames || myPublicProfileDoc?.ownedFramesCount || 0,
+      ownedVehiclesCount: myStoreCounts.vehicles || myPublicProfileDoc?.ownedVehiclesCount || 0,
+      followingCount: socialGraph.followingIds.length,
+      followersCount: socialGraph.followerIds.length,
+      friendsCount: socialGraph.friendIds.length,
+      visitorsCount: myVisitors.length,
+    };
+  }, [state.profile, myPublicProfileDoc, firestoreWallet?.country, firestoreWallet?.gender, firestoreWallet?.age, equippedLoadout, myStoreCounts, socialGraph, myVisitors.length, appPricingConfig.animatedAvatar?.freeMinVipTier]);
 
-  const syncAgencyWallet = useCallback(async () => {
-    if (!firebaseUser) return;
-    try {
-      const res = await fetchAgencyStatus(firebaseUser.uid);
-      if (res.agency) {
-        setState((prev) =>
-          prev.coins === res.agency!.coinBalance
-            ? prev
-            : { ...prev, coins: res.agency!.coinBalance }
-        );
-      }
-    } catch {
-      // Server temporarily unreachable
-    }
-  }, [firebaseUser]);
-
+  // Automatic 30-day animated GIF avatar expiry watcher: removes expired GIF & restores previous static avatar in Firebase
+  const revertedAnimatedAvatarKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (firebaseUser) syncAgencyWallet();
-  }, [firebaseUser, syncAgencyWallet]);
+    if (!firebaseUser || !myPublicProfileDoc) return;
+    const freeMinVip = appPricingConfig.animatedAvatar?.freeMinVipTier ?? 7;
+    const hasFreeVip = (liveProfile.vipTier || 0) >= freeMinVip;
+    const expiresAt = myPublicProfileDoc.animatedAvatarExpiresAt ?? 0;
+    if (!myPublicProfileDoc.animatedAvatarIsGif || hasFreeVip || expiresAt <= 0) return;
 
-  const handleSyncCoinsFromAgency = useCallback((balance: number) => {
-    setState((prev) => (prev.coins === balance ? prev : { ...prev, coins: balance }));
-  }, []);
+    const runCheck = () => {
+      if (Date.now() < expiresAt) return;
+      const key = `${firebaseUser.uid}:${expiresAt}`;
+      if (revertedAnimatedAvatarKeyRef.current === key) return;
+      revertedAnimatedAvatarKeyRef.current = key;
+      const restoredUrl = myPublicProfileDoc.previousStaticPhotoURL || '';
+      setState((prev) => ({
+        ...prev,
+        profile: {
+          ...prev.profile,
+          avatar: restoredUrl,
+          animatedAvatarIsGif: false,
+          animatedAvatarExpiresAt: 0,
+        },
+      }));
+      void updateOwnProfileInFirestore(firebaseUser.uid, {
+        photoURL: restoredUrl,
+        animatedAvatarIsGif: false,
+        animatedAvatarExpiresAt: 0,
+      }).catch(() => {});
+      showToast('انتهت مدة الصورة المتحركة (30 يوماً) وتمت استعادة صورتك السابقة تلقائياً — يمكنك الشراء مجدداً في أي وقت');
+    };
+
+    runCheck();
+    const timer = window.setInterval(runCheck, 60_000);
+    return () => window.clearInterval(timer);
+  }, [
+    firebaseUser,
+    myPublicProfileDoc,
+    liveProfile.vipTier,
+    appPricingConfig.animatedAvatar?.freeMinVipTier,
+  ]);
+
+  // Silent global app pre-sync: encrypts & caches gifts, store sections, and top legendary media on device
+  useEffect(() => {
+    if (!firebaseUser) return;
+    startGlobalAppPreSync();
+  }, [firebaseUser]);
 
   const navigate = useCallback((route: ScreenRoute) => {
     setHistory((prev) => [...prev, route]);
@@ -367,6 +1016,11 @@ export default function App() {
 
   const handleSignOut = async () => {
     try {
+      if (firebaseUser && joinedRoomId) {
+        await leaveRoomSessionInFirestore(joinedRoomId, firebaseUser.uid);
+      }
+      setMinimizedRoom(null);
+      setJoinedRoomId(null);
       await signOut(auth);
       showToast('تم تسجيل الخروج بنجاح');
     } catch {
@@ -412,15 +1066,116 @@ export default function App() {
   const handleUpdateProfile = (patch: Partial<UserProfile>) => {
     setState((prev) => ({
       ...prev,
-      profile: { ...prev.profile, ...patch },
+      profile: {
+        ...prev.profile,
+        ...patch,
+        ...(patch.country ? { countryName: getCountryNameAr(patch.country) } : {}),
+      },
     }));
-    if (firebaseUser && (patch.name !== undefined || patch.bio !== undefined || patch.country !== undefined)) {
+    if (
+      firebaseUser &&
+      (patch.name !== undefined ||
+        patch.bio !== undefined ||
+        patch.country !== undefined ||
+        patch.gender !== undefined ||
+        patch.age !== undefined ||
+        patch.avatar !== undefined ||
+        patch.previousStaticAvatar !== undefined ||
+        patch.animatedAvatarExpiresAt !== undefined ||
+        patch.animatedAvatarIsGif !== undefined ||
+        patch.cover !== undefined)
+    ) {
+      if (patch.name && patch.name.trim()) {
+        void updateAuthProfile(firebaseUser, {
+          displayName: patch.name.trim().slice(0, 80),
+        }).catch(() => {});
+      }
       updateOwnProfileInFirestore(firebaseUser.uid, {
         displayName: patch.name,
         bio: patch.bio,
         country: patch.country,
+        gender: patch.gender,
+        age: patch.age,
+        photoURL: patch.avatar,
+        previousStaticPhotoURL: patch.previousStaticAvatar,
+        animatedAvatarExpiresAt: patch.animatedAvatarExpiresAt,
+        animatedAvatarIsGif: patch.animatedAvatarIsGif,
+        coverUrl: patch.cover,
+      }).catch((err) => {
+        console.error('Failed to persist profile update to Firestore:', err);
+        showToast('تعذر حفظ التعديل في السحابة — تأكد من الاتصال وحاول مجدداً');
+      });
+    }
+  };
+
+  const handleActivateAnimatedAvatar = async (params: {
+    gifUrl: string;
+    priceCoins: number;
+    durationDays: number;
+    isVipFree: boolean;
+  }): Promise<boolean> => {
+    const cleanCost = params.isVipFree ? 0 : Math.max(0, Math.floor(params.priceCoins));
+    if (cleanCost > 0 && !isOwnerEmail && state.coins < cleanCost) {
+      showToast('رصيد الكوينز غير كافٍ لشراء الصورة المتحركة (GIF)');
+      return false;
+    }
+
+    if (firebaseUser && cleanCost > 0) {
+      const txResult = await spendCoinsForGiftInFirestore({
+        uid: firebaseUser.uid,
+        senderName: liveProfile.name,
+        giftId: `animated_avatar_${Date.now()}`,
+        giftName: `صورة رمزية متحركة GIF (${params.durationDays} يوماً)`,
+        unitPrice: cleanCost,
+        quantity: 1,
+        totalCoins: cleanCost,
+        categoryLabel: 'الملف الشخصي',
+        isOwnerInfinite: isOwnerEmail,
+      });
+      if (!txResult.ok) {
+        if (typeof txResult.balance === 'number') {
+          setState((prev) => ({ ...prev, coins: txResult.balance! }));
+        }
+        showToast(txResult.message);
+        return false;
+      }
+      if (typeof txResult.newBalance === 'number' && !isOwnerEmail) {
+        setState((prev) => ({ ...prev, coins: txResult.newBalance }));
+      }
+    } else if (cleanCost > 0 && !isOwnerEmail) {
+      setState((prev) => ({ ...prev, coins: Math.max(0, prev.coins - cleanCost) }));
+    }
+
+    // Preserve previous static avatar so it returns automatically after 30 days
+    const prevStatic =
+      !liveProfile.animatedAvatarIsGif && liveProfile.avatar
+        ? liveProfile.avatar
+        : liveProfile.previousStaticAvatar || '';
+    const expiresAt = params.isVipFree
+      ? 0
+      : Date.now() + Math.max(1, Math.floor(params.durationDays)) * 24 * 60 * 60 * 1000;
+
+    setState((prev) => ({
+      ...prev,
+      profile: {
+        ...prev.profile,
+        avatar: params.gifUrl,
+        previousStaticAvatar: prevStatic,
+        animatedAvatarIsGif: true,
+        animatedAvatarExpiresAt: expiresAt,
+      },
+    }));
+
+    if (firebaseUser) {
+      await updateOwnProfileInFirestore(firebaseUser.uid, {
+        photoURL: params.gifUrl,
+        previousStaticPhotoURL: prevStatic,
+        animatedAvatarIsGif: true,
+        animatedAvatarExpiresAt: expiresAt,
       }).catch(() => {});
     }
+
+    return true;
   };
 
   const handleRecharge = (coinsAmount: number, priceUsd: string) => {
@@ -510,6 +1265,9 @@ export default function App() {
     if (patch.micLayout !== undefined && VALID_MIC_LAYOUTS.has(patch.micLayout)) persistable.micLayout = patch.micLayout;
     if (patch.micAppearance !== undefined) persistable.micAppearance = patch.micAppearance;
     if (patch.roomCover !== undefined) persistable.roomCover = patch.roomCover;
+    if ('roomCoverExpiresAt' in patch) persistable.roomCoverExpiresAt = patch.roomCoverExpiresAt ?? 0;
+    if (patch.roomBackground !== undefined) persistable.roomBackground = patch.roomBackground;
+    if ('roomBackgroundExpiresAt' in patch) persistable.roomBackgroundExpiresAt = patch.roomBackgroundExpiresAt ?? 0;
     if (patch.roomName !== undefined) persistable.roomName = patch.roomName;
     if (patch.roomTopic !== undefined) persistable.roomTopic = patch.roomTopic;
     if (patch.roomTopicDesc !== undefined) persistable.roomTopicDesc = patch.roomTopicDesc;
@@ -521,14 +1279,40 @@ export default function App() {
     if (patch.textChatEnabled !== undefined) persistable.textChatEnabled = patch.textChatEnabled;
     if (patch.publicScreenFloating !== undefined) persistable.publicScreenFloating = patch.publicScreenFloating;
 
-    if (Object.keys(persistable).length > 0) {
-      writeSavedRoomPrefs(activeRoomId, persistable);
+    if (Object.keys(persistable).length > 0 || patch.lockedSeats !== undefined) {
+      if (Object.keys(persistable).length > 0) {
+        writeSavedRoomPrefs(activeRoomId, persistable);
+      }
       if (activeRoomId !== '__default__') {
-        writeSavedRoomPrefs('__default__', persistable);
-        if (persistable.micLayout !== undefined || persistable.isLocked !== undefined) {
+        if (Object.keys(persistable).length > 0) {
+          writeSavedRoomPrefs('__default__', persistable);
+        }
+        if (
+          persistable.roomName !== undefined ||
+          persistable.roomTag !== undefined ||
+          persistable.micLayout !== undefined ||
+          persistable.isLocked !== undefined ||
+          persistable.roomCover !== undefined ||
+          'roomCoverExpiresAt' in patch ||
+          persistable.roomBackground !== undefined ||
+          'roomBackgroundExpiresAt' in patch ||
+          persistable.textChatEnabled !== undefined ||
+          patch.lockedSeats !== undefined
+        ) {
           void updateRoomSettingsInFirestore(activeRoomId, {
+            title: persistable.roomName,
+            tag: persistable.roomTag,
+            hostName: liveProfile.name,
+            country: liveProfile.country,
             micLayout: persistable.micLayout,
             isLocked: persistable.isLocked,
+            lockedSeats: patch.lockedSeats,
+            textChatEnabled: persistable.textChatEnabled,
+            coverUrl: persistable.roomCover,
+            coverExpiresAt: 'roomCoverExpiresAt' in patch ? (patch.roomCoverExpiresAt ?? 0) : undefined,
+            backgroundUrl: persistable.roomBackground,
+            backgroundExpiresAt:
+              'roomBackgroundExpiresAt' in patch ? (patch.roomBackgroundExpiresAt ?? 0) : undefined,
           });
         }
       }
@@ -542,6 +1326,63 @@ export default function App() {
           ? { ...prev.customRoomCovers, [activeRoomId]: patch.roomCover }
           : prev.customRoomCovers,
     }));
+  };
+
+  const handlePurchaseCustomRoomBackground = async (
+    costCoins: number,
+    roomId: string,
+    durationLabel = '24 ساعة',
+  ): Promise<boolean> => {
+    if (isOwnerEmail) return true;
+    const cleanCost = Math.max(0, Math.floor(costCoins));
+    if (state.coins < cleanCost) {
+      showToast(`رصيد الكونزات غير كافٍ — تحتاج إلى ${cleanCost.toLocaleString('en-US')} كونز`);
+      return false;
+    }
+
+    if (firebaseUser) {
+      const txResult = await spendCoinsForGiftInFirestore({
+        uid: firebaseUser.uid,
+        senderName: liveProfile.name,
+        roomId,
+        giftId: `custom_room_bg_${Date.now()}`,
+        giftName: `خلفية غرفة مخصصة (${durationLabel})`,
+        unitPrice: cleanCost,
+        quantity: 1,
+        totalCoins: cleanCost,
+        categoryLabel: 'خلفية الغرفة',
+        isOwnerInfinite: isOwnerEmail,
+      });
+      if (!txResult.ok) {
+        if (typeof txResult.balance === 'number') {
+          setState((prev) => ({ ...prev, coins: txResult.balance! }));
+        }
+        showToast(txResult.message);
+        return false;
+      }
+      setState((prev) => ({
+        ...prev,
+        coins:
+          txResult.newBalance >= 0
+            ? txResult.newBalance
+            : Math.max(0, prev.coins - cleanCost),
+        profile: {
+          ...prev.profile,
+          wealthNeededXp: Math.max(0, prev.profile.wealthNeededXp - cleanCost),
+        },
+      }));
+    } else {
+      setState((prev) => ({
+        ...prev,
+        coins: Math.max(0, prev.coins - cleanCost),
+        profile: {
+          ...prev.profile,
+          wealthNeededXp: Math.max(0, prev.profile.wealthNeededXp - cleanCost),
+        },
+      }));
+    }
+
+    return true;
   };
 
   const handleAddRoomLog = (action: string) => {
@@ -579,11 +1420,13 @@ export default function App() {
       roomId?: string;
       unitPrice?: number;
       recipients?: { uid: string; name: string }[];
+      optimisticDeducted?: boolean;
     },
   ): Promise<boolean> => {
     const qty = Math.max(1, Math.min(99, Math.floor(options?.quantity ?? 1)));
     const totalCoins = Math.max(0, Math.floor(price) * qty);
-    if (state.coins < totalCoins) {
+    const alreadyOptimistic = Boolean(options?.optimisticDeducted);
+    if (!isOwnerEmail && !alreadyOptimistic && state.coins < totalCoins) {
       showToast('رصيد الكونزات غير كافٍ — قم بالشحن من المحفظة');
       return false;
     }
@@ -600,6 +1443,7 @@ export default function App() {
         totalCoins,
         categoryLabel: options?.categoryLabel,
         recipients: options?.recipients,
+        isOwnerInfinite: isOwnerEmail,
       });
       if (!txResult.ok) {
         if (typeof txResult.balance === 'number') {
@@ -610,7 +1454,14 @@ export default function App() {
       }
       setState((prev) => ({
         ...prev,
-        coins: txResult.newBalance >= 0 ? txResult.newBalance : Math.max(0, prev.coins - totalCoins),
+        ...(alreadyOptimistic || isOwnerEmail
+          ? {}
+          : {
+              coins:
+                txResult.newBalance >= 0
+                  ? txResult.newBalance
+                  : Math.max(0, prev.coins - totalCoins),
+            }),
         profile: {
           ...prev.profile,
           wealthNeededXp: Math.max(0, prev.profile.wealthNeededXp - totalCoins),
@@ -619,7 +1470,9 @@ export default function App() {
     } else {
       setState((prev) => ({
         ...prev,
-        coins: Math.max(0, prev.coins - totalCoins),
+        ...(alreadyOptimistic || isOwnerEmail
+          ? {}
+          : { coins: Math.max(0, prev.coins - totalCoins) }),
         profile: {
           ...prev.profile,
           wealthNeededXp: Math.max(0, prev.profile.wealthNeededXp - totalCoins),
@@ -627,57 +1480,75 @@ export default function App() {
       }));
     }
 
-    syncUnifiedWalletSpend({
-      requestId: generateRequestId('gift'),
-      userId: state.profile.id,
-      coinsAmount: totalCoins,
-      reason: `إرسال هدية ${giftName} ×${qty} داخل الغرفة`,
-    })
-      .then((res) => {
-        if (res.agencyLinked && res.state?.agency) {
-          handleSyncCoinsFromAgency(res.state.agency.coinBalance);
-        }
-      })
-      .catch(() => {});
-
-    showToast(
-      qty > 1
-        ? `تم إرسال ${giftName} ×${qty} (-${totalCoins.toLocaleString('en-US')} كونز)`
-        : `تم إرسال ${giftName} (-${totalCoins.toLocaleString('en-US')} كونز)`,
-    );
+    if (!alreadyOptimistic) {
+      showToast(
+        isOwnerEmail
+          ? qty > 1
+            ? `تم إرسال ${giftName} ×${qty} (∞)`
+            : `تم إرسال ${giftName} (∞)`
+          : qty > 1
+            ? `تم إرسال ${giftName} ×${qty} (-${totalCoins.toLocaleString('en-US')} كونز)`
+            : `تم إرسال ${giftName} (-${totalCoins.toLocaleString('en-US')} كونز)`,
+      );
+    }
     void giftId;
     return true;
   };
 
   const handleSpendCoins = (amount: number, reason: string): boolean => {
-    if (state.coins < amount) {
+    const cleanCost = Math.max(0, Math.floor(amount));
+    if (!isOwnerEmail && state.coins < cleanCost) {
       showToast('رصيد الكونزات غير كافٍ — قم بالشحن من المحفظة');
       return false;
     }
     setState((prev) => ({
       ...prev,
-      coins: Math.max(0, prev.coins - amount),
+      coins: isOwnerEmail ? prev.coins : Math.max(0, prev.coins - cleanCost),
       profile: {
         ...prev.profile,
-        wealthNeededXp: Math.max(0, prev.profile.wealthNeededXp - amount),
+        wealthNeededXp: Math.max(0, prev.profile.wealthNeededXp - cleanCost),
       },
     }));
-    syncUnifiedWalletSpend({
-      requestId: generateRequestId('store'),
-      userId: state.profile.id,
-      coinsAmount: amount,
-      reason,
-    })
-      .then((res) => {
-        if (res.agencyLinked && res.state?.agency) {
-          handleSyncCoinsFromAgency(res.state.agency.coinBalance);
+    if (firebaseUser && cleanCost > 0) {
+      void spendCoinsForGiftInFirestore({
+        uid: firebaseUser.uid,
+        senderName: liveProfile.name,
+        giftId: `store_${Date.now()}`,
+        giftName: reason.slice(0, 80),
+        unitPrice: cleanCost,
+        quantity: 1,
+        totalCoins: cleanCost,
+        categoryLabel: 'المتجر',
+        isOwnerInfinite: isOwnerEmail,
+      }).then((txResult) => {
+        if (!txResult.ok && typeof txResult.balance === 'number') {
+          setState((prev) => ({ ...prev, coins: txResult.balance! }));
+          showToast(txResult.message);
         }
-      })
-      .catch(() => {});
+      });
+    }
     return true;
   };
 
-  const handleEnterRoom = (room: RoomSummary) => {
+  const handleEnterRoom = async (room: RoomSummary) => {
+    // Enforce room blacklist before entering any room owned by another user
+    if (
+      firebaseUser &&
+      room.id !== firebaseUser.uid &&
+      room.hostId !== firebaseUser.uid &&
+      !isOwnerEmail
+    ) {
+      const banned = await checkIsUserBannedInRoom(room.id, firebaseUser.uid);
+      if (banned) {
+        showToast('أنت في القائمة السوداء لهذه الغرفة ولا يمكنك الدخول إليها');
+        return;
+      }
+    }
+
+    if (firebaseUser && joinedRoomId && joinedRoomId !== room.id) {
+      void leaveRoomSessionInFirestore(joinedRoomId, firebaseUser.uid);
+    }
+
     const allPrefs = readAllSavedRoomPrefs();
     const saved = allPrefs[room.id] || {};
     const liveDoc = liveRooms.find((r) => r.id === room.id);
@@ -688,22 +1559,168 @@ export default function App() {
           ? (liveDoc.micLayout as RoomSettingsState['micLayout'])
           : state.roomState.micLayout;
 
+    const resolvedBgExpiresAt =
+      typeof liveDoc?.backgroundExpiresAt === 'number' && liveDoc.backgroundUrl
+        ? liveDoc.backgroundExpiresAt
+        : typeof saved.roomBackgroundExpiresAt === 'number'
+          ? saved.roomBackgroundExpiresAt
+          : 0;
+    const isBgExpired = resolvedBgExpiresAt > 0 && Date.now() >= resolvedBgExpiresAt;
+
+    const rawBgCandidate = liveDoc?.backgroundUrl || saved.roomBackground || '';
+    const resolvedRoomBg =
+      isBgExpired || !rawBgCandidate || rawBgCandidate === LEGACY_PLAIN_ROOM_BG
+        ? APP_IMAGES.lionRoomBg
+        : rawBgCandidate;
+
     setState((prev) => ({
       ...prev,
       roomState: {
         ...prev.roomState,
         ...saved,
         micLayout: resolvedMicLayout,
-        roomName: saved.roomName || room.title,
-        roomTag: saved.roomTag || room.category,
+        roomNumber: liveDoc?.roomNumber || room.roomNumber,
+        hostId: liveDoc?.hostId || room.hostId,
+        roomName: liveDoc?.title || saved.roomName || room.title,
+        lockedSeats: Array.isArray(liveDoc?.lockedSeats) ? liveDoc.lockedSeats : prev.roomState.lockedSeats,
+        textChatEnabled:
+          typeof liveDoc?.textChatEnabled === 'boolean'
+            ? liveDoc.textChatEnabled
+            : saved.textChatEnabled ?? true,
+        roomTag:
+          (liveDoc?.tag === 'Chat' || liveDoc?.tag === 'Party' ? liveDoc.tag : undefined) ||
+          saved.roomTag ||
+          room.category,
         roomCover:
+          liveDoc?.coverUrl ||
           saved.roomCover ||
           prev.customRoomCovers[room.id] ||
           room.coverSrc ||
-          prev.roomState.roomCover,
+          '',
+        roomCoverExpiresAt: undefined,
+        roomBackground: resolvedRoomBg,
+        roomBackgroundExpiresAt: isBgExpired ? undefined : resolvedBgExpiresAt || undefined,
       },
     }));
-    navigate({ name: 'voiceRoom', roomId: room.id });
+
+    setMinimizedRoom(null);
+    setJoinedRoomId(room.id);
+    if (firebaseUser) {
+      const memberPayload = {
+        uid: firebaseUser.uid,
+        displayName: liveProfile.name,
+        accountId: liveProfile.accountId,
+        photoURL: liveProfile.avatar || firebaseUser.photoURL || undefined,
+      };
+      if (room.id === firebaseUser.uid) {
+        void ensurePersonalRoomInFirestore(room.id, {
+          uid: firebaseUser.uid,
+          name: liveProfile.name,
+          accountId: liveProfile.accountId,
+          country: liveProfile.country,
+          title: liveDoc?.title || saved.roomName || room.title,
+          coverUrl:
+            liveDoc?.coverUrl ||
+            saved.roomCover ||
+            state.customRoomCovers[room.id] ||
+            room.coverSrc,
+        }).then((ensured) => {
+          if (ensured.roomNumber) {
+            setState((prev) => ({
+              ...prev,
+              roomState: {
+                ...prev.roomState,
+                roomNumber: prev.roomState.roomNumber || ensured.roomNumber,
+                hostId: firebaseUser.uid,
+              },
+            }));
+          }
+          return joinRoomSessionInFirestore(room.id, memberPayload);
+        });
+      } else {
+        void joinRoomSessionInFirestore(room.id, memberPayload);
+      }
+    }
+
+    setHistory((prev) => {
+      const top = prev[prev.length - 1];
+      if (top && top.name === 'voiceRoom' && top.roomId === room.id) return prev;
+      return [...prev, { name: 'voiceRoom', roomId: room.id }];
+    });
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  };
+
+  const handleOpenMyRoom = () => {
+    if (!firebaseUser) return;
+    const canonicalDoc = liveRooms.find((r) => r.id === firebaseUser.uid);
+    if (canonicalDoc) {
+      handleEnterRoom(mapVoiceRoomDocToSummary(canonicalDoc, 0));
+      return;
+    }
+    const savedOwn = readAllSavedRoomPrefs()[firebaseUser.uid];
+    handleEnterRoom({
+      id: firebaseUser.uid,
+      hostId: firebaseUser.uid,
+      roomNumber: myPublicProfileDoc?.ownedRoomNumber,
+      title: savedOwn?.roomName || state.roomState.roomName || `غرفة ${liveProfile.name}`,
+      hostName: liveProfile.name,
+      country: liveProfile.country,
+      category: 'Party',
+      listeners: 1,
+      theme: 'violet',
+      coverType: 'crown',
+      coverSrc: savedOwn?.roomCover || state.customRoomCovers[firebaseUser.uid] || undefined,
+      tag: savedOwn?.roomTag || state.roomState.roomTag || 'مجلس صوتي',
+    });
+  };
+
+  const leaveVoiceRoomView = useCallback(() => {
+    setHistory((prev) => {
+      const next = [...prev];
+      while (next.length > 1 && next[next.length - 1].name === 'voiceRoom') {
+        next.pop();
+      }
+      if (next.length === 1 && next[0].name === 'voiceRoom') {
+        return [{ name: 'tabs', tab: 'discovery' }];
+      }
+      return next;
+    });
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }, []);
+
+  const handleMinimizeRoom = (activeId: string) => {
+    const liveDoc = liveRooms.find((r) => r.id === activeId);
+    const summary: RoomSummary = liveDoc
+      ? mapVoiceRoomDocToSummary(liveDoc, 0)
+      : {
+          id: activeId,
+          roomNumber: state.roomState.roomNumber,
+          hostId: state.roomState.hostId,
+          title: state.roomState.roomName || 'غرفة لمتنا',
+          hostName: liveProfile.name,
+          country: liveProfile.country,
+          category: 'Party',
+          listeners: 1,
+          theme: 'violet',
+          coverType: 'crown',
+          coverSrc: state.customRoomCovers[activeId] || state.roomState.roomCover || undefined,
+          tag: state.roomState.roomTag || 'مجلس صوتي',
+        };
+    setMinimizedRoom(summary);
+    setJoinedRoomId(activeId);
+    leaveVoiceRoomView();
+    showToast('تم حفظ الغرفة في الشاشة المصغّرة');
+  };
+
+  const handleExitRoom = (activeId: string) => {
+    if (firebaseUser) {
+      void leaveRoomSessionInFirestore(activeId, firebaseUser.uid);
+    }
+    setJoinedRoomId((prev) => (prev === activeId ? null : prev));
+    setMinimizedRoom((prev) => (prev?.id === activeId ? null : prev));
+    if (currentRoute.name === 'voiceRoom') {
+      leaveVoiceRoomView();
+    }
   };
 
   const handleCreateRoom = async (payload: {
@@ -716,14 +1733,17 @@ export default function App() {
   }) => {
     if (!firebaseUser) return;
     try {
-      const roomId = await createRealRoom({
+      const { roomId, roomNumber } = await createRealRoom({
         ...payload,
         hostId: firebaseUser.uid,
         hostName: liveProfile.name,
+        accountId: liveProfile.accountId,
       });
-      showToast('تم إنشاء الغرفة الصوتية وحفظها في Firebase');
+      showToast(`تم فتح غرفتك الصوتية · ID الغرفة: ${roomNumber}`);
       handleEnterRoom({
         id: roomId,
+        roomNumber,
+        hostId: firebaseUser.uid,
         title: payload.title,
         hostName: liveProfile.name,
         country: payload.country,
@@ -739,7 +1759,7 @@ export default function App() {
   };
 
   const handleToggleFollowUser = async (userId: string) => {
-    if (!firebaseUser) return;
+    if (!firebaseUser || userId === firebaseUser.uid) return;
     const target = directoryUsers.find((u) => u.id === userId);
     const currentlyFollowing = followSet.has(userId);
     try {
@@ -750,9 +1770,14 @@ export default function App() {
           displayName: target?.name || 'مستخدم',
           country: target?.country,
         },
-        currentlyFollowing
+        currentlyFollowing,
+        {
+          name: liveProfile.name,
+          avatar: liveProfile.avatar,
+          accountId: liveProfile.accountId,
+        }
       );
-      showToast(currentlyFollowing ? 'تم إلغاء المتابعة' : 'تمت المتابعة بنجاح');
+      showToast(currentlyFollowing ? 'تم إلغاء المتابعة' : 'تمت المتابعة وإرسال إشعار له');
     } catch {
       showToast('تعذر تحديث حالة المتابعة');
     }
@@ -773,33 +1798,10 @@ export default function App() {
   };
 
   const handleOpenChatWithUser = (user: SocialUser) => {
-    const existing = state.threads.find(
-      (t) => t.name === user.name || t.id === `thr-u-${user.id}`
-    );
-    if (existing) {
-      navigate({ name: 'directChat', threadId: existing.id });
-      return;
-    }
-    const newThreadId = `thr-u-${user.id}`;
-    setState((prev) => ({
-      ...prev,
-      threads: [
-        {
-          id: newThreadId,
-          name: user.name,
-          time: 'الآن',
-          preview: 'ابدأ المحادثة الآن',
-          unread: 0,
-          vipTier: user.vipTier,
-          initials: user.initials,
-          hue: user.hue,
-          avatarSrc: user.avatarSrc,
-          messages: [],
-        },
-        ...prev.threads,
-      ],
-    }));
-    navigate({ name: 'directChat', threadId: newThreadId });
+    if (!firebaseUser || user.id === firebaseUser.uid) return;
+    const threadId = buildDmThreadId(firebaseUser.uid, user.id);
+    setActiveChatPeerDraft(user);
+    navigate({ name: 'directChat', threadId });
   };
 
   const handleToggleVipSetting = (key: keyof VipPrivacySettings) => {
@@ -813,7 +1815,7 @@ export default function App() {
   const handleConvertCoinsToVip = (coinsToSpend: number, requestId: string) => {
     const result = executeCoinToVipConversion({
       state: state.vipSystem,
-      availableCoins: state.coins,
+      availableCoins: isOwnerEmail ? Math.max(state.coins, coinsToSpend) : state.coins,
       coinsToSpend,
       requestId,
       userId: state.profile.id,
@@ -825,22 +1827,22 @@ export default function App() {
     }
     setState((prev) => ({
       ...prev,
-      coins: Math.max(0, prev.coins + result.coinsDelta),
+      coins: isOwnerEmail ? prev.coins : Math.max(0, prev.coins + result.coinsDelta),
       vipSystem: result.nextState,
     }));
-    if (result.coinsDelta < 0) {
-      syncUnifiedWalletSpend({
-        requestId: generateRequestId('vipconv'),
-        userId: state.profile.id,
-        coinsAmount: Math.abs(result.coinsDelta),
-        reason: 'تحويل كوينز إلى نقاط VIP',
-      })
-        .then((res) => {
-          if (res.agencyLinked && res.state?.agency) {
-            handleSyncCoinsFromAgency(res.state.agency.coinBalance);
-          }
-        })
-        .catch(() => {});
+    if (firebaseUser && result.coinsDelta < 0) {
+      const spend = Math.abs(result.coinsDelta);
+      void spendCoinsForGiftInFirestore({
+        uid: firebaseUser.uid,
+        senderName: liveProfile.name,
+        giftId: `vipconv_${Date.now()}`,
+        giftName: 'تحويل كوينز إلى نقاط VIP',
+        unitPrice: spend,
+        quantity: 1,
+        totalCoins: spend,
+        categoryLabel: 'VIP',
+        isOwnerInfinite: isOwnerEmail,
+      });
     }
     showToast(result.log?.note ?? 'تم تحويل الكوينز إلى نقاط VIP بنجاح');
   };
@@ -896,28 +1898,101 @@ export default function App() {
     showToast(result.log?.note ?? 'تم تنفيذ الصيانة بنجاح');
   };
 
-  const handleSendDirectMessage = (threadId: string, text: string) => {
-    const now = new Date();
-    const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(
-      now.getMinutes()
-    ).padStart(2, '0')}`;
-    setState((prev) => ({
-      ...prev,
-      threads: prev.threads.map((thr) =>
-        thr.id === threadId
-          ? {
-              ...thr,
-              unread: 0,
-              preview: text,
-              time: timeStr,
-              messages: [
-                ...thr.messages,
-                { id: `dm-${Date.now()}`, fromMe: true, text, time: timeStr },
-              ],
-            }
-          : thr
-      ),
-    }));
+  const resolvePeerInfo = (thr: ChatThread) => {
+    const peerUid = thr.peerUid || '';
+    const matched = searchableUsers.find((u) => u.id === peerUid);
+    return {
+      uid: peerUid,
+      name: matched?.name || thr.name || 'مستخدم',
+      avatar: matched?.avatarSrc || thr.avatarSrc,
+      vipTier: matched?.vipTier ?? thr.vipTier ?? 0,
+      frameUrl: matched?.frameUrl || thr.peerFrameUrl,
+    };
+  };
+
+  const handleSendDirectMessage = async (thr: ChatThread, text: string) => {
+    if (!firebaseUser || !thr.peerUid) return;
+    try {
+      await sendDirectMessageInFirestore({
+        sender: {
+          uid: firebaseUser.uid,
+          name: liveProfile.name,
+          avatar: liveProfile.avatar,
+          vipTier: liveProfile.vipTier,
+          frameUrl: liveProfile.frameUrl,
+        },
+        peer: resolvePeerInfo(thr),
+        text,
+        type: 'text',
+      });
+    } catch {
+      showToast('تعذر إرسال الرسالة — تحقق من الاتصال');
+    }
+  };
+
+  const handleSendDirectImage = async (thr: ChatThread, file: File) => {
+    if (!firebaseUser || !thr.peerUid) return;
+    try {
+      const imageUrl = await uploadUserImageToStorage('dm', thr.id, file, 1080);
+      await sendDirectMessageInFirestore({
+        sender: {
+          uid: firebaseUser.uid,
+          name: liveProfile.name,
+          avatar: liveProfile.avatar,
+          vipTier: liveProfile.vipTier,
+          frameUrl: liveProfile.frameUrl,
+        },
+        peer: resolvePeerInfo(thr),
+        text: '',
+        type: 'image',
+        imageUrl,
+      });
+    } catch (err) {
+      console.error('DM image send failed:', err);
+      showToast('تعذر إرسال الصورة حالياً — حاول مرة أخرى');
+    }
+  };
+
+  const handleSendDirectVoice = async (
+    thr: ChatThread,
+    blob: Blob,
+    mimeType: string,
+    durationSec: number
+  ) => {
+    if (!firebaseUser || !thr.peerUid) return;
+    try {
+      const audioUrl = await uploadVoiceBlobToStorage(thr.id, blob, mimeType);
+      await sendDirectMessageInFirestore({
+        sender: {
+          uid: firebaseUser.uid,
+          name: liveProfile.name,
+          avatar: liveProfile.avatar,
+          vipTier: liveProfile.vipTier,
+          frameUrl: liveProfile.frameUrl,
+        },
+        peer: resolvePeerInfo(thr),
+        text: '',
+        type: 'voice',
+        audioUrl,
+        audioDurationSec: durationSec,
+      });
+    } catch (err) {
+      console.error('DM voice send failed:', err);
+      showToast('تعذر إرسال الرسالة الصوتية حالياً — حاول مرة أخرى');
+    }
+  };
+
+  const handleLoadoutChange = (loadout: EquippedStoreLoadout) => {
+    setEquippedLoadout(loadout);
+    if (!firebaseUser) return;
+    const inv = loadUserStoreInventory(firebaseUser.uid);
+    const items = Object.values(inv.items);
+    const ownedFramesCount = items.filter((i) => i.sectionId === 'frames').length;
+    const ownedVehiclesCount = items.filter((i) => i.sectionId === 'entries').length;
+    void syncEquippedLoadoutToFirestore(firebaseUser.uid, loadout, {
+      ownedFramesCount,
+      ownedVehiclesCount,
+    });
   };
 
   const handleBuyOrEquipFrame = (id: string, name: string, price: number) => {
@@ -926,71 +2001,133 @@ export default function App() {
       showToast(`تم تفعيل ${name}`);
       return;
     }
-    if (state.coins < price) {
+    if (!isOwnerEmail && state.coins < price) {
       showToast('رصيد الكونزات غير كافٍ لشراء هذا الإطار');
       return;
     }
     setState((prev) => ({
       ...prev,
-      coins: prev.coins - price,
+      coins: isOwnerEmail ? prev.coins : prev.coins - price,
       ownedFrames: [...prev.ownedFrames, id],
       activeFrameId: id,
     }));
-    syncUnifiedWalletSpend({
-      requestId: generateRequestId('frame'),
-      userId: state.profile.id,
-      coinsAmount: price,
-      reason: `شراء إطار ${name} من المتجر`,
-    })
-      .then((res) => {
-        if (res.agencyLinked && res.state?.agency) {
-          handleSyncCoinsFromAgency(res.state.agency.coinBalance);
-        }
-      })
-      .catch(() => {});
+    if (firebaseUser && price > 0) {
+      void spendCoinsForGiftInFirestore({
+        uid: firebaseUser.uid,
+        senderName: liveProfile.name,
+        giftId: `frame_${id}`,
+        giftName: `شراء إطار ${name}`,
+        unitPrice: price,
+        quantity: 1,
+        totalCoins: price,
+        categoryLabel: 'المتجر',
+        isOwnerInfinite: isOwnerEmail,
+      });
+    }
     showToast(`تم شراء وتفعيل ${name}`);
   };
+
+  // Dedicated Official Promotional Website (/download or /site)
+  if (isWebsiteMode) {
+    return <OfficialWebsiteScreen onOpenApp={enterMobileApp} />;
+  }
 
   // Loading gate while Firebase Auth initializes
   if (!authReady) {
     return (
-      <div
-        dir="rtl"
-        className="min-h-screen w-full bg-[#0B0414] flex flex-col items-center justify-center gap-3 text-white"
-      >
-        <div className="w-10 h-10 rounded-full border-2 border-[#FFD700]/30 border-t-[#FFD700] animate-spin" />
-        <p className="text-sm font-bold text-[#FFE066]">جارٍ التحقق من الجلسة...</p>
-      </div>
+      <MobilePhoneShell onOpenWebsite={openOfficialWebsite}>
+        <div
+          dir="rtl"
+          className="min-h-full w-full bg-[#0B0414] flex flex-col items-center justify-center gap-3 text-white py-24"
+        >
+          <div className="w-10 h-10 rounded-full border-2 border-[#FFD700]/30 border-t-[#FFD700] animate-spin" />
+          <p className="text-sm font-bold text-[#FFE066]">جارٍ التحقق من الجلسة...</p>
+        </div>
+      </MobilePhoneShell>
     );
   }
 
   // Real Auth Gate — No unauthenticated mock app access
   if (!firebaseUser) {
-    return <AuthScreen onAuthenticated={(u) => setFirebaseUser(u)} />;
+    return (
+      <MobilePhoneShell onOpenWebsite={openOfficialWebsite}>
+        <AuthScreen
+          onAuthenticated={(u) => setFirebaseUser(u)}
+          onOpenWebsite={openOfficialWebsite}
+        />
+      </MobilePhoneShell>
+    );
+  }
+
+  // Mandatory 4-step Onboarding for newly registered users (Name -> Country -> Gender -> Age)
+  if (firestoreWallet && firestoreWallet.onboardingCompleted === false) {
+    return (
+      <MobilePhoneShell onOpenWebsite={openOfficialWebsite}>
+        <OnboardingScreen
+          initialName={firestoreWallet.displayName || firebaseUser.displayName || ''}
+          initialCountry={(firestoreWallet.country as CountryCode) || 'DZ'}
+          avatarUrl={firebaseUser.photoURL || undefined}
+          accountId={firestoreWallet.accountId}
+          onComplete={async ({ displayName, country, gender, age }) => {
+            await updateAuthProfile(firebaseUser, {
+              displayName: displayName.slice(0, 80),
+            }).catch(() => {});
+            await updateOwnProfileInFirestore(firebaseUser.uid, {
+              displayName,
+              country,
+              gender,
+              age,
+              onboardingCompleted: true,
+            });
+            void ensurePersonalRoomInFirestore(firebaseUser.uid, {
+              uid: firebaseUser.uid,
+              name: displayName,
+              accountId: firestoreWallet.accountId,
+              country,
+              title: `غرفة ${displayName}`,
+            }).catch(() => {});
+            setState((prev) => ({
+              ...prev,
+              profile: {
+                ...prev.profile,
+                name: displayName,
+                country,
+                countryName: getCountryNameAr(country),
+                gender,
+                age,
+              },
+            }));
+            showToast(`أهلاً بك يا ${displayName} في لمتنا!`);
+          }}
+        />
+      </MobilePhoneShell>
+    );
   }
 
   // Banned user lock
   if (firestoreWallet?.banned) {
     return (
-      <div
-        dir="rtl"
-        className="min-h-screen w-full bg-[#0B0414] flex items-center justify-center p-6 text-white"
-      >
-        <div className="max-w-md w-full rounded-3xl bg-[#1A0920] border border-rose-500/45 p-8 text-center space-y-4">
-          <Ban className="w-12 h-12 text-rose-400 mx-auto" />
-          <h1 className="text-xl font-extrabold">تم تقييد هذا الحساب</h1>
-          <p className="text-sm text-white/70">
-            تم حظر وصول هذا الحساب من قبل إدارة المنصة. يرجى التواصل مع الإدارة للمراجعة.
-          </p>
-          <button
-            type="button"
-            onClick={handleSignOut}
-            className="h-11 px-6 rounded-full bg-rose-600 text-sm font-bold cursor-pointer"
-          >
-            تسجيل الخروج
-          </button>
+      <MobilePhoneShell onOpenWebsite={openOfficialWebsite}>
+        <div
+          dir="rtl"
+          className="min-h-full w-full bg-[#0B0414] flex items-center justify-center p-6 text-white"
+        >
+          <div className="max-w-md w-full rounded-3xl bg-[#1A0920] border border-rose-500/45 p-8 text-center space-y-4">
+            <Ban className="w-12 h-12 text-rose-400 mx-auto" />
+            <h1 className="text-xl font-extrabold">تم تقييد هذا الحساب</h1>
+            <p className="text-sm text-white/70">
+              تم حظر وصول هذا الحساب من قبل إدارة المنصة. يرجى التواصل مع الإدارة للمراجعة.
+            </p>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="h-11 px-6 rounded-full bg-rose-600 text-sm font-bold cursor-pointer"
+            >
+              تسجيل الخروج
+            </button>
+          </div>
         </div>
-      </div>
+      </MobilePhoneShell>
     );
   }
 
@@ -1012,7 +2149,12 @@ export default function App() {
           return (
             <DiscoveryScreen
               rooms={mappedRooms}
+              userCountry={liveProfile.country}
               customRoomCovers={state.customRoomCovers}
+              monthEndBonusConfig={monthEndBonusConfig}
+              earnedMonthlyBonusCoins={earnedMonthlyBonusCoins}
+              vipMonthEndBonusConfig={vipMonthEndBonusConfig}
+              earnedMonthlyBonusVipPoints={earnedMonthlyBonusVipPoints}
               onCreateRoom={handleCreateRoom}
               onNavigate={navigate}
               onEnterRoom={handleEnterRoom}
@@ -1025,12 +2167,20 @@ export default function App() {
               profiles={publicProfiles}
               rooms={mappedRooms}
               customRoomCovers={state.customRoomCovers}
+              currentProfile={liveProfile}
               onEnterRoom={handleEnterRoom}
+              onOpenUserProfile={(uid) => navigate({ name: 'publicProfile', userId: uid })}
             />
           );
         }
         if (currentRoute.tab === 'messages') {
-          return <MessagesScreen threads={state.threads} onNavigate={navigate} />;
+          return (
+            <MessagesScreen
+              threads={liveDmThreads}
+              unreadNotificationsCount={unreadNotificationsCount}
+              onNavigate={navigate}
+            />
+          );
         }
         return (
           <ProfileHubScreen
@@ -1043,6 +2193,7 @@ export default function App() {
             onLinkGoogle={handleLinkGoogleAccount}
             onResendVerification={handleResendOwnerVerification}
             onSignOut={handleSignOut}
+            onOpenMyRoom={handleOpenMyRoom}
             onNavigate={navigate}
             onCopyId={handleCopyId}
           />
@@ -1080,15 +2231,17 @@ export default function App() {
         );
 
       case 'publicProfile': {
-        const targetUser = currentRoute.userId
-          ? directoryUsers.find((u) => u.id === currentRoute.userId)
-          : undefined;
+        const targetUser =
+          currentRoute.userId && currentRoute.userId !== firebaseUser.uid
+            ? searchableUsers.find((u) => u.id === currentRoute.userId)
+            : undefined;
         return (
           <PublicProfileScreen
             profile={liveProfile}
             targetUser={targetUser}
+            allUsers={searchableUsers}
             isOwnerEmail={isOwnerEmail}
-            rooms={mappedRooms}
+            rooms={allSearchableRooms}
             onToggleFollow={handleToggleFollowUser}
             onBlockUser={handleBlockUser}
             onEnterRoom={handleEnterRoom}
@@ -1116,7 +2269,11 @@ export default function App() {
         return (
           <EditProfileScreen
             profile={liveProfile}
+            coins={state.coins}
+            isInfiniteCoins={isOwnerEmail}
+            pricingConfig={appPricingConfig}
             onUpdateProfile={handleUpdateProfile}
+            onActivateAnimatedAvatar={handleActivateAnimatedAvatar}
             onToast={showToast}
             onBack={goBack}
           />
@@ -1129,9 +2286,14 @@ export default function App() {
             coins={state.coins}
             diamonds={state.diamonds}
             vipPoints={state.vipSystem.vipPoints}
+            isInfiniteCoins={isOwnerEmail}
+            hasActiveAgency={hasActiveRechargeAgency}
             invoices={state.invoices}
             firebaseUser={firebaseUser}
             firestoreWallet={firestoreWallet}
+            monthEndBonusConfig={monthEndBonusConfig}
+            vipMonthEndBonusConfig={vipMonthEndBonusConfig}
+            pricingConfig={appPricingConfig}
             onRecharge={handleRecharge}
             onExchange={handleExchange}
             onOpenRechargeAgency={() => navigate({ name: 'rechargeAgency' })}
@@ -1150,30 +2312,87 @@ export default function App() {
             : liveDoc?.micLayout && VALID_MIC_LAYOUTS.has(liveDoc.micLayout)
               ? (liveDoc.micLayout as RoomSettingsState['micLayout'])
               : state.roomState.micLayout;
+        const resolvedBgExpiresAt =
+          typeof liveDoc?.backgroundExpiresAt === 'number' && liveDoc.backgroundUrl
+            ? liveDoc.backgroundExpiresAt
+            : typeof savedPrefs?.roomBackgroundExpiresAt === 'number'
+              ? savedPrefs.roomBackgroundExpiresAt
+              : state.roomState.roomBackgroundExpiresAt || 0;
+        const isBgExpired = resolvedBgExpiresAt > 0 && Date.now() >= resolvedBgExpiresAt;
+
+        const rawActiveBg =
+          liveDoc?.backgroundUrl ||
+          savedPrefs?.roomBackground ||
+          state.roomState.roomBackground ||
+          '';
+        const resolvedActiveBg =
+          isBgExpired || !rawActiveBg || rawActiveBg === LEGACY_PLAIN_ROOM_BG
+            ? APP_IMAGES.lionRoomBg
+            : rawActiveBg;
+
         const effectiveRoomState: RoomSettingsState = {
           ...state.roomState,
           ...(savedPrefs || {}),
+          roomNumber: liveDoc?.roomNumber || state.roomState.roomNumber,
+          hostId: liveDoc?.hostId || state.roomState.hostId,
+          roomName: liveDoc?.title || savedPrefs?.roomName || state.roomState.roomName,
+          roomTag:
+            (liveDoc?.tag === 'Chat' || liveDoc?.tag === 'Party' ? liveDoc.tag : undefined) ||
+            savedPrefs?.roomTag ||
+            state.roomState.roomTag,
           micLayout: resolvedMicLayout,
+          roomCover:
+            liveDoc?.coverUrl ||
+            savedPrefs?.roomCover ||
+            state.customRoomCovers[activeId] ||
+            state.roomState.roomCover ||
+            '',
+          roomCoverExpiresAt: undefined,
+          roomBackground: resolvedActiveBg,
+          roomBackgroundExpiresAt: isBgExpired ? undefined : resolvedBgExpiresAt || undefined,
         };
         return (
           <VoiceRoomScreen
             roomId={activeId}
             profile={liveProfile}
             coins={state.coins}
+            isInfiniteCoins={isOwnerEmail}
+            isOwnerEmail={isOwnerEmail}
             roomState={effectiveRoomState}
             users={directoryUsers}
+            dmThreads={liveDmThreads}
+            unreadNotificationsCount={unreadNotificationsCount}
+            notifications={myNotifications}
+            equippedFrame={equippedLoadout.frame}
             equippedWave={equippedLoadout.wave}
             equippedEntry={equippedLoadout.entry}
+            equippedBubble={equippedLoadout.bubble}
+            equippedBanner={equippedLoadout.banner}
+            pricingConfig={appPricingConfig}
             onUpdateRoom={handleUpdateRoom}
+            onPurchaseCustomRoomBackground={(cost, durationLabel) =>
+              handlePurchaseCustomRoomBackground(cost, activeId, durationLabel)
+            }
             onAddLog={handleAddRoomLog}
             onSendGift={handleSendGift}
             onCoinsSynced={(bal) => setState((prev) => ({ ...prev, coins: bal }))}
             onOpenWallet={() => navigate({ name: 'wallet', initialTab: 'recharge' })}
             onOpenUserProfile={(u) => navigate({ name: 'publicProfile', userId: u.id })}
             onOpenChat={handleOpenChatWithUser}
+            onSendDirectMessage={handleSendDirectMessage}
+            onSendDirectImage={handleSendDirectImage}
+            onSendDirectVoice={handleSendDirectVoice}
+            onMarkDmThreadRead={(threadId) => {
+              if (firebaseUser) void markDmThreadReadInFirestore(threadId, firebaseUser.uid);
+            }}
+            onMarkNotificationRead={(notifId) => {
+              if (firebaseUser) void markNotificationReadInFirestore(firebaseUser.uid, notifId);
+            }}
             onToggleFollow={handleToggleFollowUser}
+            onBlockUser={handleBlockUser}
             onToast={showToast}
-            onExit={goBack}
+            onMinimize={() => handleMinimizeRoom(activeId)}
+            onExit={() => handleExitRoom(activeId)}
           />
         );
       }
@@ -1186,6 +2405,7 @@ export default function App() {
             profileAvatar={liveProfile.avatar}
             profileId={liveProfile.accountId || liveProfile.id}
             coins={state.coins}
+            isInfiniteCoins={isOwnerEmail}
             vipSystem={state.vipSystem}
             onConvertCoins={handleConvertCoinsToVip}
             onUpgradeTier={handleUpgradeVipTier}
@@ -1198,6 +2418,7 @@ export default function App() {
         return (
           <SettingsScreen
             isOwnerEmail={isOwnerEmail}
+            onOpenWebsite={openOfficialWebsite}
             onNavigate={navigate}
             onToast={showToast}
             onBack={goBack}
@@ -1251,11 +2472,27 @@ export default function App() {
             profileName={liveProfile.name}
             profileAvatar={liveProfile.avatar}
             coins={state.coins}
+            isInfiniteCoins={isOwnerEmail}
             ownedFrames={state.ownedFrames}
             activeFrameId={state.activeFrameId}
+            pricingConfig={appPricingConfig}
             onBuyOrEquipFrame={handleBuyOrEquipFrame}
             onSpendCoins={handleSpendCoins}
-            onLoadoutChange={setEquippedLoadout}
+            onLoadoutChange={handleLoadoutChange}
+            onToast={showToast}
+            onBack={goBack}
+          />
+        );
+
+      case 'myBag':
+        return (
+          <MyBagScreen
+            uid={firebaseUser.uid}
+            profile={liveProfile}
+            isOwnerEmail={isOwnerEmail}
+            onLoadoutChange={handleLoadoutChange}
+            onOpenShop={() => navigate({ name: 'shop' })}
+            onOpenVip={() => navigate({ name: 'vipCenter', initialTier: liveProfile.vipTier })}
             onToast={showToast}
             onBack={goBack}
           />
@@ -1278,10 +2515,11 @@ export default function App() {
         return (
           <RechargeAgencyScreen
             userId={liveProfile.id}
+            accountId={liveProfile.accountId}
             userName={liveProfile.name}
-            onSyncCoinsFromAgency={handleSyncCoinsFromAgency}
             onOpenAdmin={() => navigate({ name: 'rechargeAgencyAdmin' })}
             canOpenAdmin={isOwnerEmail}
+            isInfiniteCoins={isOwnerEmail}
             onToast={showToast}
             onBack={goBack}
           />
@@ -1311,8 +2549,8 @@ export default function App() {
         return (
           <RechargeAgencyAdminScreen
             currentUserId={liveProfile.id}
+            currentAccountId={liveProfile.accountId}
             currentUserName={liveProfile.name}
-            onAgencyCoinsMaybeChanged={syncAgencyWallet}
             onToast={showToast}
             onBack={goBack}
           />
@@ -1321,26 +2559,54 @@ export default function App() {
       case 'search':
         return (
           <SearchScreen
-            rooms={mappedRooms}
+            rooms={allSearchableRooms}
+            users={searchableUsers}
             recentIds={state.recentSearchIds}
             onClearHistory={() => {
               setState((prev) => ({ ...prev, recentSearchIds: [] }));
               showToast('تم مسح سجل البحث');
             }}
+            onSaveHistory={(term) => {
+              const clean = term.trim();
+              if (!clean) return;
+              setState((prev) => ({
+                ...prev,
+                recentSearchIds: [
+                  clean,
+                  ...prev.recentSearchIds.filter((item) => item !== clean),
+                ].slice(0, 10),
+              }));
+            }}
             onEnterRoom={handleEnterRoom}
+            onOpenUserProfile={(u) => navigate({ name: 'publicProfile', userId: u.id })}
             onBack={goBack}
           />
         );
 
       case 'userList': {
+        const viewingOther = Boolean(
+          currentRoute.userId && currentRoute.userId !== firebaseUser.uid
+        );
         const list =
-          currentRoute.kind === 'following'
-            ? followingUsers
-            : currentRoute.kind === 'followers'
-            ? []
-            : currentRoute.kind === 'friends'
-            ? []
-            : [];
+          currentRoute.kind === 'visitors'
+            ? visitorUsers
+            : viewingOther
+              ? (() => {
+                  if (!otherUserListGraph) return [];
+                  const ids =
+                    currentRoute.kind === 'following'
+                      ? otherUserListGraph.followingIds
+                      : currentRoute.kind === 'followers'
+                        ? otherUserListGraph.followerIds
+                        : otherUserListGraph.friendIds;
+                  const idSet = new Set(ids);
+                  return searchableUsers.filter((u) => idSet.has(u.id));
+                })()
+              : currentRoute.kind === 'following'
+                ? followingUsers
+                : currentRoute.kind === 'followers'
+                  ? followerUsers
+                  : friendUsers;
         return (
           <UserListScreen
             kind={currentRoute.kind}
@@ -1353,17 +2619,104 @@ export default function App() {
       }
 
       case 'systemChat':
-        return <SystemChatScreen kind={currentRoute.kind} onBack={goBack} />;
+        return (
+          <SystemChatScreen
+            kind={currentRoute.kind}
+            notifications={myNotifications}
+            onOpenUser={(uid) => navigate({ name: 'publicProfile', userId: uid })}
+            onMarkRead={(notifId) => {
+              if (firebaseUser) void markNotificationReadInFirestore(firebaseUser.uid, notifId);
+            }}
+            onBack={goBack}
+          />
+        );
 
       case 'directChat': {
-        const thr = state.threads.find((t) => t.id === currentRoute.threadId);
+        const existingThr = liveDmThreads.find((t) => t.id === currentRoute.threadId);
+        // Derive peer UID from threadId (`uidA_uidB`) if thread doc isn't created/synced yet
+        const derivedPeerUid = (() => {
+          const prefix = `${firebaseUser.uid}_`;
+          const suffix = `_${firebaseUser.uid}`;
+          if (currentRoute.threadId.startsWith(prefix)) {
+            return currentRoute.threadId.slice(prefix.length);
+          }
+          if (currentRoute.threadId.endsWith(suffix)) {
+            return currentRoute.threadId.slice(0, -suffix.length);
+          }
+          return '';
+        })();
+        const matchedPeer =
+          activeChatPeerDraft &&
+          buildDmThreadId(firebaseUser.uid, activeChatPeerDraft.id) === currentRoute.threadId
+            ? activeChatPeerDraft
+            : derivedPeerUid
+              ? searchableUsers.find((u) => u.id === derivedPeerUid) ?? null
+              : null;
+
+        const thr: ChatThread | null =
+          existingThr ||
+          (matchedPeer
+            ? {
+                id: currentRoute.threadId,
+                peerUid: matchedPeer.id,
+                peerFrameUrl: matchedPeer.frameUrl,
+                peerFrameKind: matchedPeer.frameKind,
+                name: matchedPeer.name,
+                time: '',
+                preview: 'ابدأ المحادثة الآن',
+                unread: 0,
+                vipTier: matchedPeer.vipTier,
+                initials: matchedPeer.initials,
+                hue: matchedPeer.hue,
+                avatarSrc: matchedPeer.avatarSrc,
+                messages: [],
+              }
+            : derivedPeerUid
+              ? {
+                  id: currentRoute.threadId,
+                  peerUid: derivedPeerUid,
+                  name: 'مستخدم',
+                  time: '',
+                  preview: 'ابدأ المحادثة الآن',
+                  unread: 0,
+                  initials: 'م',
+                  hue: 'from-purple-500 to-indigo-900',
+                  messages: [],
+                }
+              : null);
         if (!thr) {
-          return <MessagesScreen threads={state.threads} onNavigate={navigate} />;
+          return (
+            <MessagesScreen
+              threads={liveDmThreads}
+              unreadNotificationsCount={unreadNotificationsCount}
+              onNavigate={navigate}
+            />
+          );
         }
+        const formattedMessages: ChatThread['messages'] = activeThreadMessages.map((m) => {
+          const dt = m.createdAt?.toDate?.();
+          const time = dt
+            ? `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`
+            : 'الآن';
+          return {
+            id: m.id,
+            fromMe: m.senderUid === firebaseUser.uid,
+            text: m.text || '',
+            time,
+            type: m.type || 'text',
+            imageUrl: m.imageUrl,
+            audioUrl: m.audioUrl,
+            audioDurationSec: m.audioDurationSec,
+          };
+        });
         return (
           <DirectChatScreen
             thread={thr}
-            onSend={(text) => handleSendDirectMessage(thr.id, text)}
+            messagesOverride={formattedMessages}
+            onSend={(text) => handleSendDirectMessage(thr, text)}
+            onSendImage={(file) => handleSendDirectImage(thr, file)}
+            onSendVoice={(blob, mime, dur) => handleSendDirectVoice(thr, blob, mime, dur)}
+            onOpenProfile={(peerUid) => navigate({ name: 'publicProfile', userId: peerUid })}
             onBack={goBack}
           />
         );
@@ -1372,168 +2725,122 @@ export default function App() {
   };
 
   return (
-    <div dir="rtl" className="min-h-screen w-full bg-[#0B0614] text-white">
-      <ToastBanner message={toast} />
+    <MobilePhoneShell onOpenWebsite={openOfficialWebsite}>
+      <div
+        dir="rtl"
+        className={`min-h-full w-full text-white ${isFullscreenRoom ? 'bg-transparent' : 'bg-[#0B0614]'}`}
+      >
+        <ToastBanner message={toast} />
 
-      {/* Desktop RTL Side Navigation Rail */}
-      {!isFullscreenRoom && (
-        <aside className="hidden lg:flex fixed top-0 right-0 bottom-0 w-64 z-40 flex-col justify-between bg-[#14050B]/92 backdrop-blur-xl border-l border-[#FFD700]/20 px-4 py-6">
-          <div>
-            <div className="px-3 mb-7 flex items-center justify-between">
-              <span className="text-2xl font-extrabold gold-gradient-text tracking-wide">
-                لمتنا
-              </span>
-              {liveProfile.vipTier > 0 && <VipMiniBadge tier={liveProfile.vipTier} />}
+        {/* One-Time First-Login Permissions Modal (Notifications, Audio/Mic, Gallery) */}
+        {firebaseUser &&
+          !permissionsModalDismissed &&
+          !hasCompletedAppPermissions(firebaseUser.uid) && (
+            <AppPermissionsModal
+              uid={firebaseUser.uid}
+              onComplete={() => {
+                setPermissionsModalDismissed(true);
+                showToast('تم حفظ الصلاحيات بنجاح — الصوت والإشعارات مفعلة دائماً');
+              }}
+            />
+          )}
+
+        {/* Main Mobile-Only Content Canvas */}
+        <main className="min-h-full w-full">
+          {renderScreen()}
+        </main>
+
+        {/* Floating Minimized Voice Room Window (keeps session & seat active while browsing) */}
+        {minimizedRoom && currentRoute.name !== 'voiceRoom' && (() => {
+          const liveMinDoc = liveRooms.find((r) => r.id === minimizedRoom.id);
+          const liveMinRoom = liveMinDoc
+            ? mapVoiceRoomDocToSummary(liveMinDoc, 0)
+            : minimizedRoom;
+          const cover = state.customRoomCovers[liveMinRoom.id] || liveMinRoom.coverSrc;
+          return (
+            <div
+              role="region"
+              aria-label="الغرفة المصغرة"
+              className={`fixed left-3 z-50 flex items-center gap-2.5 p-2 pl-2.5 rounded-full bg-gradient-to-l from-[#2A0B45]/95 via-[#180726]/95 to-[#12041C]/95 border border-[#FFD700]/45 shadow-[0_12px_36px_rgba(0,0,0,0.65),0_0_24px_rgba(147,51,234,0.38)] backdrop-blur-xl max-w-[260px] ${
+                currentRoute.name === 'directChat' ? 'top-20' : 'bottom-24'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => handleEnterRoom(liveMinRoom)}
+                className="flex items-center gap-2.5 min-w-0 flex-1 text-right cursor-pointer"
+              >
+                <div className="relative w-11 h-11 rounded-full shrink-0">
+                  <span className="absolute -inset-1 rounded-full border-2 border-emerald-400/70 animate-ping" />
+                  <div className="relative w-full h-full rounded-full overflow-hidden border-2 border-[#FFD700]/75 bg-gradient-to-br from-purple-600 to-indigo-950 flex items-center justify-center font-extrabold text-white">
+                    {cover ? (
+                      <RoyalImage src={cover} alt={liveMinRoom.title} className="w-full h-full object-cover" />
+                    ) : (
+                      liveMinRoom.hostName[0] || 'ل'
+                    )}
+                  </div>
+                  <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-emerald-500 border border-[#14051F] flex items-center justify-center">
+                    <Radio className="w-2.5 h-2.5 text-white" />
+                  </span>
+                </div>
+                <div className="min-w-0 pr-0.5">
+                  <p className="text-xs font-extrabold text-white truncate">
+                    {liveMinRoom.title}
+                  </p>
+                  <p className="text-[10px] font-semibold text-emerald-300 tabular-nums">
+                    {Math.max(1, liveMinRoom.listeners).toLocaleString('en-US')} مستمع • العودة
+                  </p>
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleExitRoom(liveMinRoom.id)}
+                aria-label="مغادرة الغرفة"
+                className="w-8 h-8 rounded-full bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 flex items-center justify-center text-rose-200 shrink-0 cursor-pointer transition-colors"
+              >
+                <Power className="w-3.5 h-3.5" />
+              </button>
             </div>
+          );
+        })()}
 
-            <nav className="space-y-1.5">
-              {navItems
-                .slice()
-                .reverse()
-                .map((item) => {
-                  const active = isMainTabView && activeTab === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => switchTab(item.id)}
-                      className={`w-full flex items-center justify-between px-3.5 py-3 rounded-2xl transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-gradient-to-l from-[#7F1D1D]/65 via-[#4A0D18]/75 to-transparent border border-[#FFD700]/40 text-[#FFF3B0]'
-                          : 'text-white/75 hover:bg-white/[0.06] hover:text-white'
+        {/* Mobile Royal Bottom Navigation Bar (always visible on main tabs) */}
+        {isMainTabView && (
+          <nav
+            aria-label="التنقل الرئيسي"
+            className="fixed bottom-0 inset-x-0 z-40 h-20 bg-gradient-to-t from-[#160409]/98 via-[#2C0712]/95 to-[#1D0514]/88 backdrop-blur-xl border-t border-[#FFD700]/40 shadow-[0_-12px_36px_rgba(0,0,0,0.65)]"
+          >
+            <div className="h-full max-w-md mx-auto grid grid-cols-4 items-center px-2">
+              {navItems.map((item) => {
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => switchTab(item.id)}
+                    aria-label={item.label}
+                    className="relative h-full flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+                  >
+                    {active && (
+                      <span className="absolute top-0 w-10 h-0.5 rounded-full bg-gradient-to-l from-[#FFF3B0] via-[#FFD700] to-[#B45309] shadow-[0_0_10px_#FFD700]" />
+                    )}
+                    <div className="relative">
+                      <BottomNavRoyalIcon kind={item.id} active={active} />
+                    </div>
+                    <span
+                      className={`text-[11px] font-extrabold transition-colors ${
+                        active ? 'text-[#FFE066]' : 'text-white/65'
                       }`}
                     >
-                      <div className="flex items-center gap-3">
-                        <BottomNavRoyalIcon kind={item.id} active={active} />
-                        <span className="text-base font-bold">{item.label}</span>
-                      </div>
-                    </button>
-                  );
-                })}
-            </nav>
-
-            <div className="mt-6 pt-6 border-t border-white/10 space-y-1.5">
-              {isOwnerOrAdmin && (
-                <button
-                  type="button"
-                  onClick={() => navigate({ name: 'ownerAdmin' })}
-                  className="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-extrabold text-[#FFE066] bg-[#FFD700]/10 border border-[#FFD700]/30 hover:bg-[#FFD700]/20 cursor-pointer"
-                >
-                  <ShieldCheck className="w-4 h-4 text-[#FFD700]" />
-                  <span>لوحة المالك والإدارة</span>
-                </button>
-              )}
-              {isOwnerEmail && (
-                <button
-                  type="button"
-                  onClick={() => navigate({ name: 'ownerManagement' })}
-                  className="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-extrabold text-cyan-200 bg-cyan-500/10 border border-cyan-400/30 hover:bg-cyan-500/20 cursor-pointer"
-                >
-                  <ShieldCheck className="w-4 h-4 text-cyan-300" />
-                  <span>لوحة إدارة المالك</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => navigate({ name: 'voiceRoom', roomId: liveProfile.id })}
-                className="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-semibold text-white/80 hover:text-white hover:bg-white/[0.06] cursor-pointer"
-              >
-                <Home className="w-4 h-4 text-[#FFD700]" />
-                <span>غرفتي الصوتية</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate({ name: 'wallet', initialTab: 'recharge' })}
-                className="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-semibold text-white/80 hover:text-white hover:bg-white/[0.06] cursor-pointer"
-              >
-                <Wallet className="w-4 h-4 text-[#FFD700]" />
-                <span>المحفظة</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate({ name: 'vipCenter', initialTier: liveProfile.vipTier })}
-                className="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-semibold text-white/80 hover:text-white hover:bg-white/[0.06] cursor-pointer"
-              >
-                <Sparkles className="w-4 h-4 text-purple-300" />
-                <span>مركز VIP</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate({ name: 'rechargeAgency' })}
-                className="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-semibold text-white/80 hover:text-white hover:bg-white/[0.06] cursor-pointer"
-              >
-                <Coins className="w-4 h-4 text-emerald-300" />
-                <span>وكالة الشحن</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate({ name: 'settings' })}
-                className="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-semibold text-white/80 hover:text-white hover:bg-white/[0.06] cursor-pointer"
-              >
-                <Settings className="w-4 h-4 text-white/65" />
-                <span>الإعدادات</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-semibold text-rose-200/80 hover:text-rose-100 hover:bg-rose-500/10 cursor-pointer"
-              >
-                <LogOut className="w-4 h-4" />
-                <span>تسجيل الخروج</span>
-              </button>
+                      {item.label}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-          </div>
-
-          <div className="rounded-2xl bg-black/35 border border-[#FFD700]/20 p-3.5 text-center">
-            <p className="text-[11px] text-white/55 mb-0.5">رصيد الكونزات</p>
-            <p className="text-lg font-extrabold text-[#FACC15] tabular-nums">
-              {state.coins.toLocaleString('en-US')}
-            </p>
-          </div>
-        </aside>
-      )}
-
-      {/* Main Content Canvas */}
-      <main className={!isFullscreenRoom ? 'lg:pr-64 min-h-screen' : 'min-h-screen'}>
-        {renderScreen()}
-      </main>
-
-      {/* Mobile Floating Royal Bottom Navigation Bar */}
-      {isMainTabView && (
-        <nav
-          aria-label="التنقل الرئيسي"
-          className="lg:hidden fixed bottom-0 inset-x-0 z-40 h-20 bg-gradient-to-t from-[#160409]/98 via-[#2C0712]/95 to-[#1D0514]/88 backdrop-blur-xl border-t border-[#FFD700]/40 shadow-[0_-12px_36px_rgba(0,0,0,0.65)]"
-        >
-          <div className="h-full max-w-md mx-auto grid grid-cols-4 items-center px-2">
-            {navItems.map((item) => {
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => switchTab(item.id)}
-                  aria-label={item.label}
-                  className="relative h-full flex flex-col items-center justify-center gap-0.5 cursor-pointer"
-                >
-                  {active && (
-                    <span className="absolute top-0 w-10 h-0.5 rounded-full bg-gradient-to-l from-[#FFF3B0] via-[#FFD700] to-[#B45309] shadow-[0_0_10px_#FFD700]" />
-                  )}
-                  <div className="relative">
-                    <BottomNavRoyalIcon kind={item.id} active={active} />
-                  </div>
-                  <span
-                    className={`text-[11px] font-extrabold transition-colors ${
-                      active ? 'text-[#FFE066]' : 'text-white/65'
-                    }`}
-                  >
-                    {item.label}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </nav>
-      )}
-    </div>
+          </nav>
+        )}
+      </div>
+    </MobilePhoneShell>
   );
 }

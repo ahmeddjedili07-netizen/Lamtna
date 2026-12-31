@@ -1,14 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Loader2, Volume2, VolumeX } from 'lucide-react';
+import { Volume2, VolumeX } from 'lucide-react';
+import {
+  enqueueEncryptedMediaPrefetch,
+  getHotMediaUrl,
+  resolveEncryptedOrStreamUrl,
+  setGiftPlaybackBusy,
+} from '../services/secureMediaCache';
 
 interface AlphaVideoPlayerProps {
   url: string;
+  /** Optional separate audio.mp3 track that stays frame-locked with the video clock. */
+  companionAudioUrl?: string;
   className?: string;
   alt?: string;
   loop?: boolean;
   muted?: boolean;
   maxWidth?: number;
   fullScreen?: boolean;
+  hideLoader?: boolean;
   onEnded?: () => void;
   onReady?: () => void;
   onLayoutDetected?: (isPackedAlpha: boolean) => void;
@@ -49,7 +58,7 @@ export interface NormalizedAlphaLayout {
   alphaFirst: boolean;
 }
 
-const normalizedAlphaLayoutCache = new Map<string, NormalizedAlphaLayout>();
+const normalizedAlphaLayoutCache = new Map<string, NormalizedAlphaLayout | 'non-alpha'>();
 
 export function setCachedAlphaLayout(
   url: string,
@@ -71,8 +80,15 @@ export function setCachedAlphaLayout(
   });
 }
 
+export function setCachedNonAlpha(url: string): void {
+  if (!url) return;
+  normalizedAlphaLayoutCache.set(url, 'non-alpha');
+}
+
 export function getCachedAlphaLayoutNormalized(url: string): NormalizedAlphaLayout | null {
-  return normalizedAlphaLayoutCache.get(url) || null;
+  const entry = normalizedAlphaLayoutCache.get(url);
+  if (!entry || entry === 'non-alpha') return null;
+  return entry;
 }
 
 export function getCachedAlphaLayout(
@@ -80,7 +96,7 @@ export function getCachedAlphaLayout(
   videoW: number,
   videoH: number,
 ): AlphaLayout | null {
-  const n = normalizedAlphaLayoutCache.get(url);
+  const n = getCachedAlphaLayoutNormalized(url);
   if (!n || videoW <= 0 || videoH <= 0) return null;
   return {
     rgbX: Math.round(n.rgbX * videoW),
@@ -95,6 +111,136 @@ export function getCachedAlphaLayout(
   };
 }
 
+export function isCachedNonAlpha(url: string): boolean {
+  return normalizedAlphaLayoutCache.get(url) === 'non-alpha';
+}
+
+// ============================================================================
+// Shared Gesture-Unlocked Companion Audio & Zero-Wait Gift Media Preloader
+// ============================================================================
+let sharedCompanionAudioEl: HTMLAudioElement | null = null;
+const preloadedMediaUrls = new Set<string>();
+let activePreloadVideo: HTMLVideoElement | null = null;
+let activePreloadAudio: HTMLAudioElement | null = null;
+
+function getSharedCompanionAudio(): HTMLAudioElement | null {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+  if (!sharedCompanionAudioEl) {
+    const a = new Audio();
+    a.crossOrigin = 'anonymous';
+    a.preload = 'auto';
+    sharedCompanionAudioEl = a;
+  }
+  return sharedCompanionAudioEl;
+}
+
+/**
+ * Call synchronously inside the user's "إرسال" / Preview click handler so iOS Safari
+ * unlocks the companion audio element under the user activation gesture.
+ */
+export function unlockGiftAudioGesture(audioUrl?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      window.setTimeout(() => {
+        void ctx.close().catch(() => {});
+      }, 150);
+    }
+  } catch {
+    // ignore
+  }
+
+  const audio = getSharedCompanionAudio();
+  if (!audio) return;
+  try {
+    audio.pause();
+    audio.currentTime = 0;
+    if (audioUrl) {
+      const targetSrc = getHotMediaUrl(audioUrl) || resolveProxiedMediaUrl(audioUrl);
+      if (audio.src !== targetSrc && !audio.src.endsWith(targetSrc)) {
+        audio.src = targetSrc;
+      }
+      audio.muted = true;
+      audio.volume = 1;
+      const p = audio.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          audio.pause();
+          audio.currentTime = 0;
+          audio.muted = false;
+        }).catch(() => {
+          audio.muted = false;
+        });
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Downloads & encrypts a selected gift's MP4 & optional audio.mp3 into the local device vault
+ * while the user is browsing the gift tray, so pressing "إرسال" starts playback in 0ms!
+ */
+export function preloadGiftMedia(videoUrl?: string, audioUrl?: string): void {
+  if (typeof document === 'undefined') return;
+
+  if (audioUrl) {
+    const proxiedAudio = resolveProxiedMediaUrl(audioUrl);
+    enqueueEncryptedMediaPrefetch(audioUrl, proxiedAudio, 'audio/mpeg', true);
+    if (!preloadedMediaUrls.has(proxiedAudio)) {
+      preloadedMediaUrls.add(proxiedAudio);
+      try {
+        if (!activePreloadAudio) {
+          activePreloadAudio = document.createElement('audio');
+          activePreloadAudio.crossOrigin = 'anonymous';
+          activePreloadAudio.preload = 'auto';
+        }
+        activePreloadAudio.src = getHotMediaUrl(audioUrl) || proxiedAudio;
+        activePreloadAudio.load();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  if (videoUrl) {
+    const proxied = resolveProxiedMediaUrl(videoUrl);
+    enqueueEncryptedMediaPrefetch(videoUrl, proxied, 'video/mp4', true);
+    if (!preloadedMediaUrls.has(proxied)) {
+      preloadedMediaUrls.add(proxied);
+      try {
+        if (!activePreloadVideo) {
+          activePreloadVideo = document.createElement('video');
+          activePreloadVideo.crossOrigin = 'anonymous';
+          activePreloadVideo.muted = true;
+          activePreloadVideo.playsInline = true;
+          activePreloadVideo.preload = 'auto';
+        }
+        activePreloadVideo.src = getHotMediaUrl(videoUrl) || proxied;
+        activePreloadVideo.load();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+interface RegionStats {
+  avgSat: number;
+  maxSat: number;
+  avgLuma: number;
+  brightRatio: number;
+  darkRatio: number;
+  highSatRatio: number;
+}
+
 function measureRegionStats(
   data: Uint8ClampedArray,
   w: number,
@@ -103,11 +249,13 @@ function measureRegionStats(
   x1: number,
   y1: number,
   step = 2,
-): { avgSat: number; maxSat: number; avgLuma: number; brightRatio: number } {
+): RegionStats {
   let satSum = 0;
   let maxSat = 0;
   let lumaSum = 0;
   let brightCount = 0;
+  let darkCount = 0;
+  let highSatCount = 0;
   let count = 0;
 
   const sx = Math.max(0, Math.floor(x0));
@@ -126,19 +274,41 @@ function measureRegionStats(
       const luma = (r + g + b) / 3;
       satSum += sat;
       if (sat > maxSat) maxSat = sat;
+      if (sat > 28) highSatCount++;
       lumaSum += luma;
       if (luma > 18) brightCount++;
+      if (luma <= 24) darkCount++;
       count++;
     }
   }
 
-  if (count === 0) return { avgSat: 0, maxSat: 0, avgLuma: 0, brightRatio: 0 };
+  if (count === 0) {
+    return { avgSat: 0, maxSat: 0, avgLuma: 0, brightRatio: 0, darkRatio: 0, highSatRatio: 0 };
+  }
   return {
     avgSat: satSum / count,
     maxSat,
     avgLuma: lumaSum / count,
     brightRatio: brightCount / count,
+    darkRatio: darkCount / count,
+    highSatRatio: highSatCount / count,
   };
+}
+
+/**
+ * Verifies that a region behaves like a genuine grayscale alpha matte channel:
+ * - Has visible opaque foreground pixels (brightRatio > 0.015)
+ * - Has genuine transparent/dark background pixels (darkRatio > 0.02) — prevents slicing
+ *   opaque white/marble full-screen portrait videos like Legendary Lion!
+ * - Is genuinely grayscale (almost zero colorful pixels with sat > 28)
+ */
+function isTrueAlphaMatte(stats: RegionStats, maxAvgSat = 9.0, maxHighSatRatio = 0.03): boolean {
+  return (
+    stats.brightRatio > 0.015 &&
+    stats.darkRatio > 0.02 &&
+    stats.avgSat < maxAvgSat &&
+    stats.highSatRatio < maxHighSatRatio
+  );
 }
 
 function measureVerticalSeamContrast(
@@ -166,7 +336,8 @@ function measureVerticalSeamContrast(
 }
 
 /**
- * Detects ALL packed MP4 Alpha layouts:
+ * Detects ALL packed MP4 Alpha layouts while strictly protecting standard full-screen
+ * non-alpha portrait videos (like 9:16 Legendary Lion / Iron Man) from false half-screen splits:
  *   - Alpha on LEFT,  RGB on RIGHT (1:1 or 1:2 — billionaire_car, Algeria, Yemen, etc.)
  *   - RGB on LEFT,    Alpha on RIGHT (1:1 or 2:1)
  *   - Alpha on TOP,   RGB on BOTTOM (50/50 vertical stack)
@@ -179,222 +350,352 @@ export function detectPackedAlphaLayout(
 ): AlphaLayout | null {
   if (w < 64 || h < 64) return null;
 
-  const colSat = new Float32Array(w);
-  const colLuma = new Float32Array(w);
-  const colBottomLuma = new Float32Array(w);
+  const aspect = w / h;
   const rowStart = Math.floor(h * 0.04);
   const rowEnd = Math.floor(h * 0.96);
-  const rowStep = Math.max(1, Math.floor((rowEnd - rowStart) / 40));
-  let sampleRows = 0;
-  let bottomRows = 0;
+  const halfH = Math.floor(h * 0.5);
 
-  for (let y = rowStart; y < rowEnd; y += rowStep) {
-    sampleRows++;
-    const isBottom = y >= h * 0.56;
-    if (isBottom) bottomRows++;
-    const rowOff = y * w * 4;
-    for (let x = 0; x < w; x++) {
-      const i = rowOff + x * 4;
-      const r = data[i];
-      const g = data[i + 1];
-      const b = data[i + 2];
-      colSat[x] += Math.abs(r - g) + Math.abs(g - b) + Math.abs(r - b);
-      const luma = (r + g + b) / 3;
-      colLuma[x] += luma;
-      if (isBottom) colBottomLuma[x] += luma;
-    }
-  }
-
-  if (sampleRows === 0) return null;
-  for (let x = 0; x < w; x++) {
-    colSat[x] /= sampleRows;
-    colLuma[x] /= sampleRows;
-    colBottomLuma[x] = bottomRows > 0 ? colBottomLuma[x] / bottomRows : 0;
-  }
-
-  const checkBottomBlackPadding = (xStart: number, xEnd: number): boolean => {
-    let topSum = 0;
-    let botSum = 0;
-    let cnt = 0;
-    for (let x = Math.max(0, xStart + 4); x < Math.min(w, xEnd - 4); x += 2) {
-      topSum += colLuma[x];
-      botSum += colBottomLuma[x];
-      cnt++;
-    }
-    return cnt > 0 && botSum / cnt < 8 && topSum / cnt > 10;
-  };
-
-  const nearMid = Math.floor(w * 0.5);
-  const nearOneThird = Math.floor(w / 3);
-  const nearTwoThirds = Math.floor((w * 2) / 3);
-
-  // Instant check: exact 50/50 split where one half is pure grayscale & the other carries color
-  // (catches even foggy/golden intros like IMG_2112 immediately!)
-  const midLeft = measureRegionStats(data, w, 4, rowStart, nearMid - 4, rowEnd, 3);
-  const midRight = measureRegionStats(data, w, nearMid + 4, rowStart, w - 4, rowEnd, 3);
-  const midSeam = measureVerticalSeamContrast(data, w, h, nearMid);
-
-  if (midLeft.avgSat < 4.5 && midRight.avgSat > 3.5 && (midRight.avgSat >= midLeft.avgSat * 2.0 || midSeam > 18) && midLeft.brightRatio > 0.015) {
-    const halfAlpha = checkBottomBlackPadding(0, nearMid);
-    return {
-      alphaX: 0,
-      alphaY: 0,
-      alphaW: nearMid,
-      alphaH: halfAlpha ? Math.floor(h / 2) : h,
-      rgbX: nearMid,
-      rgbY: 0,
-      rgbW: w - nearMid,
-      rgbH: h,
-      alphaFirst: true,
+  // Priority check: 2:1 VAP / YYEVA packed alpha (2/3 full-height RGB + 1/3 half-height Alpha with solid black bottom padding).
+  // Note: Tall phone-portrait VAP room entries (e.g. 9:19.5 RGB + 1/2-width alpha) have total aspect ~0.58–0.75,
+  // so this high-precision check runs down to aspect >= 0.45 with strict black-bottom + grayscale-top + seam verification.
+  if (aspect >= 0.45) {
+    const findBestSeamX = (minRatio: number, maxRatio: number, fallbackX: number): { x: number; score: number } => {
+      const startX = Math.max(8, Math.floor(w * minRatio));
+      const endX = Math.min(w - 8, Math.floor(w * maxRatio));
+      let bestX = fallbackX;
+      let bestScore = -1;
+      for (let x = startX; x <= endX; x += 2) {
+        const score = measureVerticalSeamContrast(data, w, h, x);
+        if (score > bestScore) {
+          bestScore = score;
+          bestX = x;
+        }
+      }
+      return { x: bestX, score: bestScore };
     };
-  }
-  if (midRight.avgSat < 4.5 && midLeft.avgSat > 3.5 && (midLeft.avgSat >= midRight.avgSat * 2.0 || midSeam > 18) && midRight.brightRatio > 0.015) {
-    const halfAlpha = checkBottomBlackPadding(nearMid, w);
-    return {
-      rgbX: 0,
-      rgbY: 0,
-      rgbW: nearMid,
-      rgbH: h,
-      alphaX: nearMid,
-      alphaY: 0,
-      alphaW: w - nearMid,
-      alphaH: halfAlpha ? Math.floor(h / 2) : h,
-      alphaFirst: false,
-    };
-  }
 
-  let bestRgbLeftSeam = -1;
-  let bestRgbLeftScore = 0;
-  let bestAlphaLeftSeam = -1;
-  let bestAlphaLeftScore = 0;
+    const topMatteEndY = Math.max(12, Math.floor(h * 0.46));
+    const botPadStartY = Math.min(h - 12, Math.floor(h * 0.60));
 
-  const spanStart = Math.floor(w * 0.25);
-  const spanEnd = Math.floor(w * 0.75);
-  const band = Math.max(8, Math.floor(w * 0.08));
-
-  for (let x = spanStart; x <= spanEnd; x += 2) {
-    let leftSatSum = 0;
-    let leftSatMax = 0;
-    let leftCnt = 0;
-    for (let lx = Math.max(0, x - band); lx < x; lx += 2) {
-      leftSatSum += colSat[lx];
-      if (colSat[lx] > leftSatMax) leftSatMax = colSat[lx];
-      leftCnt++;
-    }
-    let rightSatSum = 0;
-    let rightSatMax = 0;
-    let rightCnt = 0;
-    for (let rx = x; rx < Math.min(w, x + band); rx += 2) {
-      rightSatSum += colSat[rx];
-      if (colSat[rx] > rightSatMax) rightSatMax = colSat[rx];
-      rightCnt++;
-    }
-    if (leftCnt === 0 || rightCnt === 0) continue;
-
-    const lAvg = leftSatSum / leftCnt;
-    const rAvg = rightSatSum / rightCnt;
-    const dist = Math.min(
-      Math.abs(x - nearMid),
-      Math.abs(x - nearOneThird),
-      Math.abs(x - nearTwoThirds),
-    );
-    const snapBonus = dist < w * 0.04 ? 1.25 : 1.0;
-
-    if (lAvg > 5 && rAvg < 11 && leftSatMax > 10 && rightSatMax < 24) {
-      const score = (lAvg - rAvg) * snapBonus;
-      if (score > bestRgbLeftScore) {
-        bestRgbLeftScore = score;
-        bestRgbLeftSeam = x;
+    // 2:1 VAP with RGB on LEFT (~2/3) and Alpha on RIGHT (~1/3, top half matte + bottom half solid black)
+    const rightSeam = findBestSeamX(0.58, 0.72, Math.floor((w * 2) / 3));
+    const splitRightX = rightSeam.score > 14 ? rightSeam.x : Math.floor((w * 2) / 3);
+    if (splitRightX >= 16 && w - splitRightX >= 16) {
+      const alphaRight13Top = measureRegionStats(data, w, splitRightX + 4, 4, w - 4, topMatteEndY, 3);
+      const alphaRight13Bot = measureRegionStats(data, w, splitRightX + 4, botPadStartY, w - 4, h - 4, 3);
+      const rightThirdHalfPad =
+        alphaRight13Bot.avgLuma < 10 &&
+        alphaRight13Bot.brightRatio < 0.02 &&
+        alphaRight13Bot.avgSat < 5 &&
+        alphaRight13Top.avgLuma > 6 &&
+        alphaRight13Top.brightRatio > 0.015;
+      if (rightThirdHalfPad) {
+        const rgbLeft23 = measureRegionStats(data, w, 4, rowStart, splitRightX - 4, rowEnd, 3);
+        const rgbLeft23Bot = measureRegionStats(data, w, 4, botPadStartY, splitRightX - 4, h - 4, 3);
+        const hasDistinctRgb =
+          rgbLeft23.avgSat > 3.0 &&
+          rgbLeft23.maxSat > 14 &&
+          (rightSeam.score > 12 || rgbLeft23Bot.avgLuma > 8 || alphaRight13Top.avgLuma > 35);
+        if (
+          alphaRight13Top.avgSat < 14 &&
+          alphaRight13Top.highSatRatio < 0.04 &&
+          hasDistinctRgb
+        ) {
+          const safeRgbW = Math.max(16, splitRightX - 1);
+          const safeAlphaX = Math.min(w - 16, splitRightX + 1);
+          return {
+            rgbX: 0,
+            rgbY: 0,
+            rgbW: safeRgbW,
+            rgbH: h,
+            alphaX: safeAlphaX,
+            alphaY: 0,
+            alphaW: Math.max(16, w - safeAlphaX),
+            alphaH: halfH,
+            alphaFirst: false,
+          };
+        }
       }
     }
 
-    if (rAvg > 5 && lAvg < 11 && rightSatMax > 10 && leftSatMax < 24) {
-      const score = (rAvg - lAvg) * snapBonus;
-      if (score > bestAlphaLeftScore) {
-        bestAlphaLeftScore = score;
-        bestAlphaLeftSeam = x;
+    // 1:2 VAP with Alpha on LEFT (~1/3, top half matte + bottom half solid black) and RGB on RIGHT (~2/3)
+    const leftSeam = findBestSeamX(0.28, 0.42, Math.floor(w / 3));
+    const splitLeftX = leftSeam.score > 14 ? leftSeam.x : Math.floor(w / 3);
+    if (splitLeftX >= 16 && w - splitLeftX >= 16) {
+      const alphaLeft13Top = measureRegionStats(data, w, 4, 4, splitLeftX - 4, topMatteEndY, 3);
+      const alphaLeft13Bot = measureRegionStats(data, w, 4, botPadStartY, splitLeftX - 4, h - 4, 3);
+      const leftThirdHalfPad =
+        alphaLeft13Bot.avgLuma < 10 &&
+        alphaLeft13Bot.brightRatio < 0.02 &&
+        alphaLeft13Bot.avgSat < 5 &&
+        alphaLeft13Top.avgLuma > 6 &&
+        alphaLeft13Top.brightRatio > 0.015;
+      if (leftThirdHalfPad) {
+        const rgbRight23 = measureRegionStats(data, w, splitLeftX + 4, rowStart, w - 4, rowEnd, 3);
+        const rgbRight23Bot = measureRegionStats(data, w, splitLeftX + 4, botPadStartY, w - 4, h - 4, 3);
+        const hasDistinctRgb =
+          rgbRight23.avgSat > 3.0 &&
+          rgbRight23.maxSat > 14 &&
+          (leftSeam.score > 12 || rgbRight23Bot.avgLuma > 8 || alphaLeft13Top.avgLuma > 35);
+        if (
+          alphaLeft13Top.avgSat < 14 &&
+          alphaLeft13Top.highSatRatio < 0.04 &&
+          hasDistinctRgb
+        ) {
+          const safeAlphaW = Math.max(16, splitLeftX - 1);
+          const safeRgbX = Math.min(w - 16, splitLeftX + 1);
+          return {
+            alphaX: 0,
+            alphaY: 0,
+            alphaW: safeAlphaW,
+            alphaH: halfH,
+            rgbX: safeRgbX,
+            rgbY: 0,
+            rgbW: Math.max(16, w - safeRgbX),
+            rgbH: h,
+            alphaFirst: true,
+          };
+        }
       }
     }
   }
 
-  const validateSplit = (seam: number, alphaOnLeft: boolean): { layout: AlphaLayout; score: number } | null => {
-    if (seam <= Math.floor(w * 0.2) || seam >= Math.floor(w * 0.8)) return null;
-    const leftStats = measureRegionStats(data, w, 4, rowStart, seam - 4, rowEnd, 3);
-    const rightStats = measureRegionStats(data, w, seam + 4, rowStart, w - 4, rowEnd, 3);
-    const alphaStats = alphaOnLeft ? leftStats : rightStats;
-    const rgbStats = alphaOnLeft ? rightStats : leftStats;
+  // Horizontal 50/50 or general side-by-side packed alpha videos have width/height >= 0.72.
+  // Standard 9:16 portrait non-alpha videos (~0.56) MUST NEVER be sliced 50/50 horizontally!
+  if (aspect >= 0.72) {
+    const colSat = new Float32Array(w);
+    const colLuma = new Float32Array(w);
+    const colBottomLuma = new Float32Array(w);
+    const rowStep = Math.max(1, Math.floor((rowEnd - rowStart) / 40));
+    let sampleRows = 0;
+    let bottomRows = 0;
 
-    if (alphaStats.avgSat > 12.5 || alphaStats.brightRatio < 0.015) return null;
-    if (rgbStats.avgSat < 4.5 || rgbStats.maxSat < 18) return null;
-    const seamJump = measureVerticalSeamContrast(data, w, h, seam);
-    const strongContrast = rgbStats.avgSat >= Math.max(alphaStats.avgSat * 1.9, alphaStats.avgSat + 4.0);
-    const seamAssisted = seamJump > 22 && alphaStats.avgSat < 7.0 && rgbStats.avgSat > alphaStats.avgSat * 1.4;
-    if (!strongContrast && !seamAssisted) return null;
+    for (let y = rowStart; y < rowEnd; y += rowStep) {
+      sampleRows++;
+      const isBottom = y >= h * 0.56;
+      if (isBottom) bottomRows++;
+      const rowOff = y * w * 4;
+      for (let x = 0; x < w; x++) {
+        const i = rowOff + x * 4;
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        colSat[x] += Math.abs(r - g) + Math.abs(g - b) + Math.abs(r - b);
+        const luma = (r + g + b) / 3;
+        colLuma[x] += luma;
+        if (isBottom) colBottomLuma[x] += luma;
+      }
+    }
 
-    const score = (rgbStats.avgSat - alphaStats.avgSat) + seamJump * 0.15;
+    if (sampleRows > 0) {
+      for (let x = 0; x < w; x++) {
+        colSat[x] /= sampleRows;
+        colLuma[x] /= sampleRows;
+        colBottomLuma[x] = bottomRows > 0 ? colBottomLuma[x] / bottomRows : 0;
+      }
 
-    if (alphaOnLeft) {
-      const halfAlpha = checkBottomBlackPadding(0, seam);
-      return {
-        score,
-        layout: {
+      const checkBottomBlackPadding = (xStart: number, xEnd: number): boolean => {
+        let topSum = 0;
+        let botSum = 0;
+        let cnt = 0;
+        for (let x = Math.max(0, xStart + 4); x < Math.min(w, xEnd - 4); x += 2) {
+          topSum += colLuma[x];
+          botSum += colBottomLuma[x];
+          cnt++;
+        }
+        return cnt > 0 && botSum / cnt < 8 && topSum / cnt > 10;
+      };
+
+      const nearMid = Math.floor(w * 0.5);
+      const nearOneThird = Math.floor(w / 3);
+      const nearTwoThirds = Math.floor((w * 2) / 3);
+      const rightThirdHalfPad = false;
+      const leftThirdHalfPad = false;
+
+      // Instant check: exact 50/50 split where one half is a true grayscale alpha matte & the other carries color
+      const midLeft = measureRegionStats(data, w, 4, rowStart, nearMid - 4, rowEnd, 3);
+      const midRight = measureRegionStats(data, w, nearMid + 4, rowStart, w - 4, rowEnd, 3);
+      const midSeam = measureVerticalSeamContrast(data, w, h, nearMid);
+
+      if (
+        !leftThirdHalfPad &&
+        !rightThirdHalfPad &&
+        isTrueAlphaMatte(midLeft, 5.5, 0.025) &&
+        midRight.avgSat > 4.0 &&
+        (midRight.avgSat >= midLeft.avgSat * 2.0 || midSeam > 18)
+      ) {
+        const halfAlpha = checkBottomBlackPadding(0, nearMid);
+        return {
           alphaX: 0,
           alphaY: 0,
-          alphaW: seam,
-          alphaH: halfAlpha ? Math.floor(h / 2) : h,
-          rgbX: seam,
+          alphaW: nearMid,
+          alphaH: halfAlpha ? halfH : h,
+          rgbX: nearMid,
           rgbY: 0,
-          rgbW: w - seam,
+          rgbW: w - nearMid,
           rgbH: h,
           alphaFirst: true,
-        },
+        };
+      }
+      if (
+        !leftThirdHalfPad &&
+        !rightThirdHalfPad &&
+        isTrueAlphaMatte(midRight, 5.5, 0.025) &&
+        midLeft.avgSat > 4.0 &&
+        (midLeft.avgSat >= midRight.avgSat * 2.0 || midSeam > 18)
+      ) {
+        const halfAlpha = checkBottomBlackPadding(nearMid, w);
+        return {
+          rgbX: 0,
+          rgbY: 0,
+          rgbW: nearMid,
+          rgbH: h,
+          alphaX: nearMid,
+          alphaY: 0,
+          alphaW: w - nearMid,
+          alphaH: halfAlpha ? halfH : h,
+          alphaFirst: false,
+        };
+      }
+
+      let bestRgbLeftSeam = -1;
+      let bestRgbLeftScore = 0;
+      let bestAlphaLeftSeam = -1;
+      let bestAlphaLeftScore = 0;
+
+      const spanStart = Math.floor(w * 0.25);
+      const spanEnd = Math.floor(w * 0.75);
+      const band = Math.max(8, Math.floor(w * 0.08));
+
+      for (let x = spanStart; x <= spanEnd; x += 2) {
+        let leftSatSum = 0;
+        let leftSatMax = 0;
+        let leftCnt = 0;
+        for (let lx = Math.max(0, x - band); lx < x; lx += 2) {
+          leftSatSum += colSat[lx];
+          if (colSat[lx] > leftSatMax) leftSatMax = colSat[lx];
+          leftCnt++;
+        }
+        let rightSatSum = 0;
+        let rightSatMax = 0;
+        let rightCnt = 0;
+        for (let rx = x; rx < Math.min(w, x + band); rx += 2) {
+          rightSatSum += colSat[rx];
+          if (colSat[rx] > rightSatMax) rightSatMax = colSat[rx];
+          rightCnt++;
+        }
+        if (leftCnt === 0 || rightCnt === 0) continue;
+
+        const lAvg = leftSatSum / leftCnt;
+        const rAvg = rightSatSum / rightCnt;
+        const dist = Math.min(
+          Math.abs(x - nearMid),
+          Math.abs(x - nearOneThird),
+          Math.abs(x - nearTwoThirds),
+        );
+        const snapBonus = dist < w * 0.04 ? 1.25 : 1.0;
+
+        if (lAvg > 5 && rAvg < 11 && leftSatMax > 10 && rightSatMax < 24) {
+          const score = (lAvg - rAvg) * snapBonus;
+          if (score > bestRgbLeftScore) {
+            bestRgbLeftScore = score;
+            bestRgbLeftSeam = x;
+          }
+        }
+
+        if (rAvg > 5 && lAvg < 11 && rightSatMax > 10 && leftSatMax < 24) {
+          const score = (rAvg - lAvg) * snapBonus;
+          if (score > bestAlphaLeftScore) {
+            bestAlphaLeftScore = score;
+            bestAlphaLeftSeam = x;
+          }
+        }
+      }
+
+      const validateSplit = (seam: number, alphaOnLeft: boolean): { layout: AlphaLayout; score: number } | null => {
+        if (seam <= Math.floor(w * 0.2) || seam >= Math.floor(w * 0.8)) return null;
+        const leftStats = measureRegionStats(data, w, 4, rowStart, seam - 4, rowEnd, 3);
+        const rightStats = measureRegionStats(data, w, seam + 4, rowStart, w - 4, rowEnd, 3);
+        const alphaStats = alphaOnLeft ? leftStats : rightStats;
+        const rgbStats = alphaOnLeft ? rightStats : leftStats;
+
+        if (!isTrueAlphaMatte(alphaStats, 10.5, 0.03)) return null;
+        if (rgbStats.avgSat < 4.5 || rgbStats.maxSat < 18) return null;
+        const seamJump = measureVerticalSeamContrast(data, w, h, seam);
+        const strongContrast = rgbStats.avgSat >= Math.max(alphaStats.avgSat * 2.0, alphaStats.avgSat + 4.5);
+        const seamAssisted = seamJump > 22 && alphaStats.avgSat < 6.5 && rgbStats.avgSat > alphaStats.avgSat * 1.5;
+        if (!strongContrast && !seamAssisted) return null;
+
+        const score = rgbStats.avgSat - alphaStats.avgSat + seamJump * 0.15;
+
+        if (alphaOnLeft) {
+          const halfAlpha = checkBottomBlackPadding(0, seam);
+          return {
+            score,
+            layout: {
+              alphaX: 0,
+              alphaY: 0,
+              alphaW: seam,
+              alphaH: halfAlpha ? Math.floor(h / 2) : h,
+              rgbX: seam,
+              rgbY: 0,
+              rgbW: w - seam,
+              rgbH: h,
+              alphaFirst: true,
+            },
+          };
+        }
+
+        const halfAlpha = checkBottomBlackPadding(seam, w);
+        return {
+          score,
+          layout: {
+            rgbX: 0,
+            rgbY: 0,
+            rgbW: seam,
+            rgbH: h,
+            alphaX: seam,
+            alphaY: 0,
+            alphaW: w - seam,
+            alphaH: halfAlpha ? Math.floor(h / 2) : h,
+            alphaFirst: false,
+          },
+        };
       };
-    }
 
-    const halfAlpha = checkBottomBlackPadding(seam, w);
-    return {
-      score,
-      layout: {
-        rgbX: 0,
-        rgbY: 0,
-        rgbW: seam,
-        rgbH: h,
-        alphaX: seam,
-        alphaY: 0,
-        alphaW: w - seam,
-        alphaH: halfAlpha ? Math.floor(h / 2) : h,
-        alphaFirst: false,
-      },
-    };
-  };
+      const candidates: Array<[number, boolean]> = [];
+      if (bestAlphaLeftSeam > 0) candidates.push([bestAlphaLeftSeam, true]);
+      if (bestRgbLeftSeam > 0) candidates.push([bestRgbLeftSeam, false]);
+      candidates.push(
+        [nearMid, true],
+        [nearMid, false],
+        [nearOneThird, true],
+        [nearTwoThirds, false],
+        [nearTwoThirds, true],
+        [nearOneThird, false],
+      );
 
-  const candidates: Array<[number, boolean]> = [];
-  if (bestAlphaLeftSeam > 0) candidates.push([bestAlphaLeftSeam, true]);
-  if (bestRgbLeftSeam > 0) candidates.push([bestRgbLeftSeam, false]);
-  candidates.push(
-    [nearMid, true],
-    [nearMid, false],
-    [nearOneThird, true],
-    [nearTwoThirds, false],
-    [nearTwoThirds, true],
-    [nearOneThird, false],
-  );
-
-  let best: { layout: AlphaLayout; score: number } | null = null;
-  for (const [seam, alphaLeft] of candidates) {
-    const res = validateSplit(seam, alphaLeft);
-    if (res && (!best || res.score > best.score)) {
-      best = res;
+      let best: { layout: AlphaLayout; score: number } | null = null;
+      for (const [seam, alphaLeft] of candidates) {
+        const res = validateSplit(seam, alphaLeft);
+        if (res && (!best || res.score > best.score)) {
+          best = res;
+        }
+      }
+      if (best) return best.layout;
     }
   }
-  if (best) return best.layout;
 
-  // Vertical stacked split (top/bottom 50/50)
+  // Vertical stacked split (top/bottom 50/50) — strictly requires a genuine grayscale alpha matte half
   const midY = Math.floor(h / 2);
   const topStats = measureRegionStats(data, w, 4, 4, w - 4, midY - 4, 4);
   const botStats = measureRegionStats(data, w, 4, midY + 4, w - 4, h - 4, 4);
 
-  if (topStats.avgSat < 9.5 && botStats.avgSat > 8 && botStats.avgSat > topStats.avgSat * 2.0 && topStats.brightRatio > 0.015) {
+  if (
+    isTrueAlphaMatte(topStats, 7.5, 0.025) &&
+    botStats.avgSat > 8 &&
+    botStats.avgSat > topStats.avgSat * 2.2
+  ) {
     return {
       alphaX: 0,
       alphaY: 0,
@@ -407,7 +708,11 @@ export function detectPackedAlphaLayout(
       alphaFirst: true,
     };
   }
-  if (botStats.avgSat < 9.5 && topStats.avgSat > 8 && topStats.avgSat > botStats.avgSat * 2.0 && botStats.brightRatio > 0.015) {
+  if (
+    isTrueAlphaMatte(botStats, 7.5, 0.025) &&
+    topStats.avgSat > 8 &&
+    topStats.avgSat > botStats.avgSat * 2.2
+  ) {
     return {
       rgbX: 0,
       rgbY: 0,
@@ -422,6 +727,54 @@ export function detectPackedAlphaLayout(
   }
 
   return null;
+}
+
+/**
+ * Fast-path check: returns true when a decoded frame clearly carries full-color non-alpha video
+ * across the entire frame, allowing instant transition to full-screen playback without waiting.
+ */
+function isClearlyNonAlphaFrame(data: Uint8ClampedArray, w: number, h: number): boolean {
+  const aspect = w / h;
+  const midY = Math.floor(h / 2);
+  const topStats = measureRegionStats(data, w, 4, 4, w - 4, midY - 4, 5);
+  const botStats = measureRegionStats(data, w, 4, midY + 4, w - 4, h - 4, 5);
+
+  if (aspect < 0.72) {
+    // Guard against tall portrait 2:1 VAP/YYEVA frames where a 1/3 side strip has grayscale top + dark bottom padding
+    const twoThirdsX = Math.floor((w * 2) / 3);
+    const oneThirdX = Math.floor(w / 3);
+    const topEndY = Math.max(12, Math.floor(h * 0.46));
+    const botStartY = Math.min(h - 12, Math.floor(h * 0.60));
+    const rightTop = measureRegionStats(data, w, twoThirdsX + 4, 4, w - 4, topEndY, 4);
+    const rightBot = measureRegionStats(data, w, twoThirdsX + 4, botStartY, w - 4, h - 4, 4);
+    const leftTop = measureRegionStats(data, w, 4, 4, oneThirdX - 4, topEndY, 4);
+    const leftBot = measureRegionStats(data, w, 4, botStartY, oneThirdX - 4, h - 4, 4);
+    const maybePortraitVap =
+      (rightTop.avgSat < 15 && rightTop.highSatRatio < 0.05 && rightBot.avgLuma < 14 && rightBot.brightRatio < 0.03) ||
+      (leftTop.avgSat < 15 && leftTop.highSatRatio < 0.05 && leftBot.avgLuma < 14 && leftBot.brightRatio < 0.03);
+    if (maybePortraitVap) return false;
+
+    // Portrait video: only non-alpha if neither top nor bottom is a grayscale alpha matte
+    const hasContent = topStats.avgLuma > 16 || botStats.avgLuma > 16;
+    const bothNotMatte = !isTrueAlphaMatte(topStats, 9.5, 0.04) && !isTrueAlphaMatte(botStats, 9.5, 0.04);
+    const hasColor = topStats.maxSat > 24 || botStats.maxSat > 24;
+    return hasContent && bothNotMatte && hasColor;
+  }
+
+  const midX = Math.floor(w / 2);
+  const leftStats = measureRegionStats(data, w, 4, 4, midX - 4, h - 4, 5);
+  const rightStats = measureRegionStats(data, w, midX + 4, 4, w - 4, h - 4, 5);
+  const bothSidesColorful =
+    leftStats.avgSat > 11 &&
+    rightStats.avgSat > 11 &&
+    leftStats.highSatRatio > 0.08 &&
+    rightStats.highSatRatio > 0.08;
+  const bothVertColorful =
+    topStats.avgSat > 11 &&
+    botStats.avgSat > 11 &&
+    topStats.highSatRatio > 0.08 &&
+    botStats.highSatRatio > 0.08;
+  return bothSidesColorful && bothVertColorful;
 }
 
 interface WebGLRendererState {
@@ -528,26 +881,28 @@ function initWebGLAlphaRenderer(canvas: HTMLCanvasElement): WebGLRendererState |
 }
 
 /**
- * Hardware-accelerated GPU Alpha MP4 player (WebGL shader with 2D Canvas fallback):
- * - Renders RGB masked smoothly by its grayscale Alpha channel at 60 FPS on iPhone Safari.
- * - Eliminates white/gray matte sides and halo edges via smoothstep luminance clipping.
- * - Supports Alpha-Left/RGB-Right, RGB-Left/Alpha-Right, and Top/Bottom stacked videos.
+ * Hardware-accelerated GPU Alpha + Full-Screen MP4 player:
+ * - Single `<video>` pipeline (zero re-download, zero desync, zero Safari autoplay drop).
+ * - Tightly locks any companion `audio.mp3` to the exact video playback clock (start/pause/buffer/drift).
+ * - Renders packed RGB+Alpha transparently via WebGL and full-screen portrait videos edge-to-edge.
  */
 export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
   url,
+  companionAudioUrl,
   className = 'w-full h-full',
   alt = 'Alpha Animation',
   loop = true,
   muted = true,
   maxWidth = 720,
   fullScreen = false,
+  hideLoader = false,
   onEnded,
   onReady,
   onLayoutDetected,
 }) => {
   const sourceVideoRef = useRef<HTMLVideoElement | null>(null);
   const webglCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const fallbackVideoRef = useRef<HTMLVideoElement | null>(null);
+  const companionAudioRef = useRef<HTMLAudioElement | null>(null);
   const onEndedRef = useRef(onEnded);
   const onReadyRef = useRef(onReady);
   const onLayoutDetectedRef = useRef(onLayoutDetected);
@@ -558,13 +913,14 @@ export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
   const [status, setStatus] = useState<'loading' | 'canvas' | 'fallback' | 'error'>('loading');
   const [canvasAspect, setCanvasAspect] = useState<string>('9 / 16');
   const [isPortraitRgb, setIsPortraitRgb] = useState<boolean>(true);
-  const [fallbackUrl, setFallbackUrl] = useState<string>(url);
+  const [isPortraitFallback, setIsPortraitFallback] = useState<boolean>(true);
   const [isMuted, setIsMuted] = useState<boolean>(muted);
   const [needsTapForSound, setNeedsTapForSound] = useState<boolean>(false);
 
+  const isMutedRef = useRef<boolean>(muted);
   useEffect(() => {
-    setFallbackUrl(url);
     setIsMuted(muted);
+    isMutedRef.current = muted;
     setNeedsTapForSound(false);
   }, [url, muted]);
 
@@ -572,13 +928,38 @@ export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
     e.stopPropagation();
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
+    isMutedRef.current = nextMuted;
     setNeedsTapForSound(false);
-    const activeVid = status === 'fallback' ? fallbackVideoRef.current : sourceVideoRef.current;
-    if (activeVid) {
-      activeVid.muted = nextMuted;
+
+    const vid = sourceVideoRef.current;
+    const comp = companionAudioRef.current;
+
+    if (comp) {
+      comp.muted = nextMuted;
       if (!nextMuted) {
-        activeVid.volume = 1;
-        void activeVid.play().catch(() => {});
+        comp.volume = 1;
+        if (vid) {
+          try {
+            comp.currentTime = vid.currentTime;
+          } catch {
+            // ignore
+          }
+        }
+        void comp.play().catch(() => {});
+      } else {
+        comp.pause();
+      }
+      if (vid) {
+        vid.muted = true;
+      }
+      return;
+    }
+
+    if (vid) {
+      vid.muted = nextMuted;
+      if (!nextMuted) {
+        vid.volume = 1;
+        void vid.play().catch(() => {});
       }
     }
   };
@@ -592,25 +973,82 @@ export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
     let rafId = 0;
     let layout: AlphaLayout | null | undefined = undefined;
     let lastCheckedTime = -1;
-    let colorfulFrameChecks = 0;
+    let nonAlphaVotes = 0;
     let activeChecks = 0;
     let retryCount = 0;
+    let playbackVisible = false;
+    let companionFailed = false;
+    let playRequested = false;
     let glState: WebGLRendererState | null = initWebGLAlphaRenderer(outCanvas);
     let ctx2d: CanvasRenderingContext2D | null = null;
     if (!glState) {
       ctx2d = outCanvas.getContext('2d');
     }
 
+    if (fullScreen) {
+      setGiftPlaybackBusy(true);
+    }
+
     setStatus('loading');
+    setNeedsTapForSound(false);
 
     const proxiedUrl = resolveProxiedMediaUrl(url);
+    const hasCachedLayoutDecision =
+      isCachedNonAlpha(url) || Boolean(getCachedAlphaLayoutNormalized(url));
 
+    // Prepare companion audio track if this gift folder includes separate audio.mp3
+    let compAudio: HTMLAudioElement | null = null;
+    if (companionAudioUrl) {
+      const proxiedAudio = resolveProxiedMediaUrl(companionAudioUrl);
+      const hotAudio = getHotMediaUrl(companionAudioUrl);
+      compAudio = fullScreen ? getSharedCompanionAudio() : new Audio();
+      if (compAudio) {
+        compAudio.crossOrigin = 'anonymous';
+        compAudio.loop = loop;
+        compAudio.preload = 'auto';
+        compAudio.volume = 1;
+        compAudio.muted = isMutedRef.current;
+        compAudio.pause();
+        try {
+          compAudio.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        const initialAudioSrc = hotAudio || proxiedAudio;
+        if (compAudio.src !== initialAudioSrc && !compAudio.src.endsWith(initialAudioSrc)) {
+          compAudio.src = initialAudioSrc;
+          compAudio.load();
+        }
+        companionAudioRef.current = compAudio;
+
+        if (!hotAudio) {
+          void resolveEncryptedOrStreamUrl(companionAudioUrl, proxiedAudio, 'audio/mpeg', true).then(
+            (res) => {
+              if (cancelled || !compAudio || !res.fromCache) return;
+              if (compAudio.paused && !playbackVisible) {
+                compAudio.src = res.url;
+                compAudio.load();
+              }
+            },
+          );
+        }
+      }
+    } else {
+      companionAudioRef.current = null;
+    }
+
+    // Configure SINGLE source video element (always start immediately so iOS Safari never deadlocks!)
     video.crossOrigin = 'anonymous';
     video.loop = loop;
-    video.muted = muted;
-    video.defaultMuted = muted;
+    // Start muted while companion audio is used OR briefly while uncached layout is detected (1-2 frames)
+    // so sound NEVER starts before the first visible video frame!
+    const startWithEmbeddedSound =
+      !companionAudioUrl && !isMutedRef.current && hasCachedLayoutDecision;
+    video.muted = !startWithEmbeddedSound;
+    video.defaultMuted = video.muted;
     video.volume = 1;
     video.playsInline = true;
+    video.autoplay = true;
     video.preload = 'auto';
 
     const srcCanvas = document.createElement('canvas');
@@ -620,8 +1058,152 @@ export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
     const alphaCanvas = document.createElement('canvas');
     const alphaCtx = alphaCanvas.getContext('2d', { willReadFrequently: true });
 
-    const applyAlphaLayout = (nextLayout: AlphaLayout) => {
+    const syncCompanionPlay = () => {
+      if (cancelled || !compAudio || companionFailed) return;
+      if (!playbackVisible || video.paused || video.readyState < 2) {
+        if (!compAudio.paused) compAudio.pause();
+        return;
+      }
+      if (isMutedRef.current) {
+        compAudio.muted = true;
+        if (!compAudio.paused) compAudio.pause();
+        return;
+      }
+      compAudio.muted = false;
+      compAudio.volume = 1;
+      try {
+        const targetTime = Math.max(0, video.currentTime);
+        if (Math.abs(compAudio.currentTime - targetTime) > 0.06) {
+          compAudio.currentTime = targetTime;
+        }
+      } catch {
+        // ignore seek before metadata
+      }
+      if (compAudio.paused) {
+        const p = compAudio.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => {
+            if (!cancelled) {
+              setIsMuted(true);
+              isMutedRef.current = true;
+              setNeedsTapForSound(true);
+            }
+          });
+        }
+      }
+    };
+
+    const activateVisibleAudioSync = (wasUncached: boolean) => {
+      if (cancelled) return;
+      if (compAudio && !companionFailed) {
+        video.muted = true;
+        if (wasUncached && video.currentTime > 0.15 && video.currentTime < 1.2) {
+          try {
+            video.currentTime = 0;
+          } catch {
+            // ignore
+          }
+        }
+        syncCompanionPlay();
+        return;
+      }
+
+      // Embedded MP4 audio path: keep single <video> pipeline sample-accurate
+      if (!isMutedRef.current) {
+        if (wasUncached && video.currentTime > 0.15 && video.currentTime < 1.2) {
+          try {
+            video.currentTime = 0;
+          } catch {
+            // ignore
+          }
+        }
+        video.muted = false;
+        video.volume = 1;
+        if (video.paused) {
+          const p = video.play();
+          if (p && typeof p.catch === 'function') {
+            p.catch(() => {
+              if (!cancelled) {
+                video.muted = true;
+                setIsMuted(true);
+                isMutedRef.current = true;
+                setNeedsTapForSound(true);
+                void video.play().catch(() => {});
+              }
+            });
+          }
+        }
+      }
+    };
+
+    const attemptVideoPlay = () => {
+      if (cancelled) return;
+      if (!video.paused && !video.ended) return;
+      playRequested = true;
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            if (cancelled) return;
+            if (playbackVisible && compAudio && !companionFailed) {
+              syncCompanionPlay();
+            }
+          })
+          .catch(() => {
+            if (cancelled) return;
+            // iOS Safari fallback: if unmuted autoplay was blocked, immediately play muted
+            // so the animation NEVER freezes blank, and show tap-for-sound pill
+            if (!video.muted) {
+              video.muted = true;
+              setIsMuted(true);
+              isMutedRef.current = true;
+              setNeedsTapForSound(true);
+              void video.play().catch(() => {});
+            }
+          });
+      }
+    };
+
+    const handleCompanionCanPlay = () => {
+      if (cancelled) return;
+      if (playbackVisible && !video.paused && compAudio && !companionFailed) {
+        syncCompanionPlay();
+      }
+    };
+
+    const handleCompanionError = () => {
+      if (cancelled) return;
+      companionFailed = true;
+      companionAudioRef.current = null;
+      // Fall back cleanly to embedded video audio if companion mp3 failed
+      if (playbackVisible && !isMutedRef.current) {
+        video.muted = false;
+      }
+    };
+
+    if (compAudio) {
+      compAudio.addEventListener('canplay', handleCompanionCanPlay);
+      compAudio.addEventListener('canplaythrough', handleCompanionCanPlay);
+      compAudio.addEventListener('loadeddata', handleCompanionCanPlay);
+      compAudio.addEventListener('error', handleCompanionError);
+    }
+
+    const enterNonAlphaFullScreen = (wasUncached = false) => {
+      layout = null;
+      playbackVisible = true;
+      setCachedNonAlpha(url);
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setIsPortraitFallback(video.videoWidth / video.videoHeight < 0.85);
+      }
+      setStatus('fallback');
+      onLayoutDetectedRef.current?.(false);
+      onReadyRef.current?.();
+      activateVisibleAudioSync(wasUncached);
+    };
+
+    const applyAlphaLayout = (nextLayout: AlphaLayout, wasUncached = false) => {
       layout = nextLayout;
+      playbackVisible = true;
       const outW = Math.min(maxWidth, Math.max(1, nextLayout.rgbW));
       const outH = Math.max(1, Math.round((nextLayout.rgbH * outW) / Math.max(1, nextLayout.rgbW)));
       outCanvas.width = outW;
@@ -635,10 +1217,11 @@ export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
         alphaCanvas.height = outH;
       }
       setCanvasAspect(`${outW} / ${outH}`);
-      setIsPortraitRgb(outW / outH < 0.72);
+      setIsPortraitRgb(outW / outH < 0.78);
       setStatus('canvas');
       onLayoutDetectedRef.current?.(true);
       onReadyRef.current?.();
+      activateVisibleAudioSync(wasUncached);
     };
 
     const drawAlphaFrame = () => {
@@ -675,25 +1258,19 @@ export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
       }
     };
 
-    const attemptPlay = () => {
-      video.play().catch(() => {
-        if (!cancelled && !video.muted) {
-          video.muted = true;
-          setIsMuted(true);
-          setNeedsTapForSound(true);
-          void video.play().catch(() => {});
-        }
-      });
-    };
-
     const renderLoop = () => {
       if (cancelled) return;
 
       if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && srcCtx) {
+        // Fast path: check session cache first (0ms detection!)
         if (layout === undefined) {
+          if (isCachedNonAlpha(url)) {
+            enterNonAlphaFullScreen(false);
+            return;
+          }
           const cached = getCachedAlphaLayout(url, video.videoWidth, video.videoHeight);
           if (cached) {
-            applyAlphaLayout(cached);
+            applyAlphaLayout(cached, false);
           }
         }
 
@@ -722,40 +1299,33 @@ export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
                 alphaFirst: detected.alphaFirst,
               };
               setCachedAlphaLayout(url, fullLayout, video.videoWidth, video.videoHeight);
-              applyAlphaLayout(fullLayout);
+              applyAlphaLayout(fullLayout, true);
             } else {
-              const timeMoved = video.currentTime > lastCheckedTime + 0.04;
+              // Fast-path immediate non-alpha classification (0–100ms!)
+              if (isClearlyNonAlphaFrame(sampleData, sampleW, sampleH)) {
+                nonAlphaVotes += 2;
+              }
+              const timeMoved = video.currentTime > lastCheckedTime + 0.03;
               if (timeMoved) {
                 lastCheckedTime = video.currentTime;
-                activeChecks++;
-                const frameStats = measureRegionStats(sampleData, sampleW, 0, 0, sampleW, sampleH, 4);
-                if (frameStats.avgLuma > 18 && frameStats.maxSat > 26) {
-                  colorfulFrameChecks++;
+                const frameStats = measureRegionStats(sampleData, sampleW, 0, 0, sampleW, sampleH, 5);
+                if (frameStats.avgLuma > 10) {
+                  activeChecks++;
+                  if (frameStats.avgLuma > 16 && frameStats.maxSat > 24 && isClearlyNonAlphaFrame(sampleData, sampleW, sampleH)) {
+                    nonAlphaVotes++;
+                  }
                 }
               }
-              if (colorfulFrameChecks >= 40 || activeChecks >= 110) {
-                layout = null;
-                setFallbackUrl(url);
-                setStatus('fallback');
-                onLayoutDetectedRef.current?.(false);
-                onReadyRef.current?.();
+              // Confirm non-alpha within ~2-3 bright frames so playback starts immediately without dropping fade-in VAP frames
+              if (nonAlphaVotes >= 3 || activeChecks >= 14) {
+                enterNonAlphaFullScreen(true);
                 return;
               }
             }
           } catch {
-            // If direct canvas read is blocked, retry once via same-origin proxy before falling back
-            if (video.src !== proxiedUrl && proxiedUrl !== url && retryCount < 1) {
-              retryCount++;
-              video.src = proxiedUrl;
-              video.load();
-            } else {
-              layout = null;
-              setFallbackUrl(url);
-              setStatus('fallback');
-              onLayoutDetectedRef.current?.(false);
-              onReadyRef.current?.();
-              return;
-            }
+            // If direct canvas read is blocked, switch immediately to native <video> playback
+            enterNonAlphaFullScreen(true);
+            return;
           }
         }
 
@@ -772,20 +1342,69 @@ export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
               alphaCanvas.height = outCanvas.height;
             }
           }
+          if (compAudio && !companionFailed && !isMutedRef.current && compAudio.paused && !video.paused) {
+            syncCompanionPlay();
+          }
         }
       }
 
       rafId = requestAnimationFrame(renderLoop);
     };
 
-    const handleLoaded = () => {
+    const handleVideoReady = () => {
       if (cancelled) return;
-      attemptPlay();
-      if (!rafId) rafId = requestAnimationFrame(renderLoop);
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setIsPortraitFallback(video.videoWidth / video.videoHeight < 0.85);
+      }
+      if (video.paused || !playRequested) {
+        attemptVideoPlay();
+      }
+      if (!rafId && layout !== null) {
+        rafId = requestAnimationFrame(renderLoop);
+      }
+    };
+
+    const handleVideoPlaying = () => {
+      if (cancelled) return;
+      if (playbackVisible && compAudio && !companionFailed) {
+        syncCompanionPlay();
+      }
+    };
+
+    const handleVideoWaitingOrPause = () => {
+      if (cancelled) return;
+      if (compAudio && !compAudio.paused) {
+        compAudio.pause();
+      }
+    };
+
+    const handleVideoTimeUpdate = () => {
+      if (cancelled || !compAudio || companionFailed) return;
+      if (playbackVisible && !video.paused && !isMutedRef.current && compAudio.paused) {
+        syncCompanionPlay();
+        return;
+      }
+      if (compAudio.paused) return;
+      const drift = Math.abs(compAudio.currentTime - video.currentTime);
+      if (drift > 0.07) {
+        try {
+          compAudio.currentTime = video.currentTime;
+        } catch {
+          // ignore
+        }
+      }
     };
 
     const handleEnded = () => {
       if (cancelled) return;
+      if (compAudio) {
+        try {
+          compAudio.pause();
+          compAudio.currentTime = 0;
+        } catch {
+          // ignore
+        }
+      }
       if (!loop) onEndedRef.current?.();
     };
 
@@ -793,36 +1412,87 @@ export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
       if (cancelled) return;
       if (retryCount < 1) {
         retryCount++;
-        const retrySrc = proxiedUrl.includes('?') ? `${proxiedUrl}&r=1` : `${proxiedUrl}?r=1`;
+        const retrySrc =
+          video.src !== url && proxiedUrl !== url
+            ? url
+            : proxiedUrl.includes('?')
+              ? `${proxiedUrl}&r=1`
+              : `${proxiedUrl}?r=1`;
         video.src = retrySrc;
         video.load();
+        attemptVideoPlay();
         return;
       }
-      setFallbackUrl(url);
-      setStatus('fallback');
+      setStatus('error');
     };
 
-    video.addEventListener('loadedmetadata', handleLoaded);
-    video.addEventListener('loadeddata', handleLoaded);
-    video.addEventListener('canplay', handleLoaded);
+    video.addEventListener('loadedmetadata', handleVideoReady);
+    video.addEventListener('loadeddata', handleVideoReady);
+    video.addEventListener('canplay', handleVideoReady);
+    video.addEventListener('playing', handleVideoPlaying);
+    video.addEventListener('waiting', handleVideoWaitingOrPause);
+    video.addEventListener('stalled', handleVideoWaitingOrPause);
+    video.addEventListener('pause', handleVideoWaitingOrPause);
+    video.addEventListener('timeupdate', handleVideoTimeUpdate);
     video.addEventListener('ended', handleEnded);
     video.addEventListener('error', handleError);
-    video.src = proxiedUrl;
-    video.load();
-    rafId = requestAnimationFrame(renderLoop);
+
+    const startWithSrc = (targetSrc: string) => {
+      if (cancelled) return;
+      video.src = targetSrc;
+      video.load();
+      // CRITICAL FOR iOS SAFARI: Invoke video.play() immediately instead of waiting for loadeddata/canplay!
+      attemptVideoPlay();
+      rafId = requestAnimationFrame(renderLoop);
+    };
+
+    const hotVideo = getHotMediaUrl(url);
+    if (hotVideo) {
+      startWithSrc(hotVideo);
+    } else {
+      void resolveEncryptedOrStreamUrl(url, proxiedUrl, 'video/mp4', true).then((res) => {
+        if (cancelled) return;
+        startWithSrc(res.url);
+      });
+    }
 
     return () => {
       cancelled = true;
+      if (fullScreen) {
+        setGiftPlaybackBusy(false);
+      }
       cancelAnimationFrame(rafId);
       rafId = 0;
-      video.removeEventListener('loadedmetadata', handleLoaded);
-      video.removeEventListener('loadeddata', handleLoaded);
-      video.removeEventListener('canplay', handleLoaded);
+      video.removeEventListener('loadedmetadata', handleVideoReady);
+      video.removeEventListener('loadeddata', handleVideoReady);
+      video.removeEventListener('canplay', handleVideoReady);
+      video.removeEventListener('playing', handleVideoPlaying);
+      video.removeEventListener('waiting', handleVideoWaitingOrPause);
+      video.removeEventListener('stalled', handleVideoWaitingOrPause);
+      video.removeEventListener('pause', handleVideoWaitingOrPause);
+      video.removeEventListener('timeupdate', handleVideoTimeUpdate);
       video.removeEventListener('ended', handleEnded);
       video.removeEventListener('error', handleError);
       video.pause();
       video.removeAttribute('src');
       video.load();
+
+      if (compAudio) {
+        compAudio.removeEventListener('canplay', handleCompanionCanPlay);
+        compAudio.removeEventListener('canplaythrough', handleCompanionCanPlay);
+        compAudio.removeEventListener('loadeddata', handleCompanionCanPlay);
+        compAudio.removeEventListener('error', handleCompanionError);
+        try {
+          compAudio.pause();
+          compAudio.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        if (companionAudioRef.current === compAudio) {
+          companionAudioRef.current = null;
+        }
+      }
+
       if (glState) {
         try {
           glState.gl.deleteTexture(glState.texture);
@@ -832,77 +1502,47 @@ export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
         glState = null;
       }
     };
-  }, [url, loop, muted, maxWidth]);
+  }, [url, companionAudioUrl, loop, maxWidth, fullScreen]);
+
+  const isFallbackVisible = status === 'fallback';
 
   return (
     <div
       className={`relative flex items-center justify-center overflow-hidden ${className}`}
       aria-label={alt}
     >
-      {/* Hidden DOM-mounted source video so iOS Safari decodes every frame reliably for WebGL/canvas alpha compositing */}
+      {/* Single unified <video> element: hidden during WebGL alpha compositing, promoted seamlessly to full-screen for non-alpha gifts */}
       <video
         ref={sourceVideoRef}
+        autoPlay
         playsInline
-        muted={isMuted}
         crossOrigin="anonymous"
-        aria-hidden="true"
-        className="absolute left-0 top-0 w-px h-px opacity-0 pointer-events-none"
+        aria-hidden={!isFallbackVisible}
+        className={
+          isFallbackVisible
+            ? fullScreen
+              ? isPortraitFallback
+                ? 'w-full h-full object-cover object-center block'
+                : 'w-full h-full object-contain object-center block'
+              : 'max-w-full max-h-full w-auto h-auto object-contain block'
+            : 'absolute left-0 top-0 w-px h-px opacity-0 pointer-events-none'
+        }
       />
 
+      {/* WebGL / 2D Canvas for packed RGB+Alpha transparent animations */}
       <canvas
         ref={webglCanvasRef}
-        style={{ aspectRatio: canvasAspect }}
+        style={fullScreen ? undefined : { aspectRatio: canvasAspect }}
         className={`${
           fullScreen
             ? isPortraitRgb
-              ? 'w-full h-full object-cover'
-              : 'max-w-full max-h-full w-full h-full object-contain'
+              ? 'w-full h-full object-cover object-center'
+              : 'w-full h-full object-contain object-center'
             : 'max-w-full max-h-full w-auto h-auto object-contain'
-        } block transition-opacity duration-150 ${
-          status === 'canvas' ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        } block transition-opacity duration-100 ${
+          status === 'canvas' ? 'opacity-100' : 'opacity-0 pointer-events-none absolute inset-0'
         }`}
       />
-
-      {status === 'fallback' && (
-        <video
-          ref={fallbackVideoRef}
-          key={fallbackUrl}
-          src={fallbackUrl}
-          autoPlay
-          loop={loop}
-          muted={isMuted}
-          playsInline
-          onEnded={() => {
-            if (!loop) onEndedRef.current?.();
-          }}
-          onError={() => {
-            const proxied = resolveProxiedMediaUrl(url);
-            if (fallbackUrl !== proxied && proxied !== url) {
-              setFallbackUrl(proxied);
-            } else {
-              setStatus('error');
-            }
-          }}
-          onLoadedData={(e) => {
-            const v = e.currentTarget;
-            v.volume = 1;
-            v.play().catch(() => {
-              if (!v.muted) {
-                v.muted = true;
-                setIsMuted(true);
-                setNeedsTapForSound(true);
-                void v.play().catch(() => {});
-              }
-            });
-            onReadyRef.current?.();
-          }}
-          className={
-            fullScreen
-              ? 'max-w-full max-h-full w-full h-full object-contain block'
-              : 'max-w-full max-h-full w-auto h-auto object-contain block'
-          }
-        />
-      )}
 
       {fullScreen && (status === 'canvas' || status === 'fallback') && (
         <button
@@ -920,14 +1560,7 @@ export const AlphaVideoPlayer: React.FC<AlphaVideoPlayerProps> = ({
         </button>
       )}
 
-      {status === 'loading' && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-amber-200/80">
-          <Loader2 className="w-6 h-6 animate-spin" />
-          <span className="text-xs font-semibold">جاري تجهيز العرض...</span>
-        </div>
-      )}
-
-      {status === 'error' && (
+      {status === 'error' && !hideLoader && (
         <div className="absolute inset-0 flex flex-col items-center justify-center text-center text-xs text-amber-200/85 p-3">
           تعذّر تشغيل الفيديو داخل الغرفة
         </div>

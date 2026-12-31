@@ -33,6 +33,7 @@ import {
   fetchWessalRoomBackgrounds,
   type WessalStorageItem,
 } from '../services/wessalStorage';
+import { RoyalImage } from '../components/AvatarWithFrame';
 
 interface OwnerManagementPanelProps {
   firebaseUser: User | null;
@@ -207,10 +208,9 @@ export const OwnerManagementPanel: React.FC<OwnerManagementPanelProps> = ({
                     className="rounded-2xl bg-[#160928] border border-white/10 overflow-hidden flex flex-col"
                   >
                     <div className="aspect-square bg-black/45 overflow-hidden">
-                      <img
+                      <RoyalImage
                         src={p.photoURL}
                         alt={p.displayName}
-                        referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
                     </div>
@@ -364,7 +364,7 @@ export const OwnerManagementPanel: React.FC<OwnerManagementPanelProps> = ({
                     >
                       <div className="w-20 h-14 rounded-xl bg-black/50 overflow-hidden shrink-0 border border-white/10 flex items-center justify-center">
                         {r.coverUrl ? (
-                          <img src={r.coverUrl} alt={r.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                          <RoyalImage src={r.coverUrl} alt={r.title} className="w-full h-full object-cover" />
                         ) : (
                           <ImageIcon className="w-5 h-5 text-white/30" />
                         )}

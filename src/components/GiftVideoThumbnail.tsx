@@ -4,320 +4,452 @@ import {
   detectPackedAlphaLayout,
   resolveProxiedMediaUrl,
   setCachedAlphaLayout,
+  setCachedNonAlpha,
 } from './AlphaVideoPlayer';
+import {
+  getEncryptedThumb,
+  getHotMediaUrl,
+  getHotThumbSync,
+  isGiftPlaybackBusy,
+  onGiftPlaybackIdle,
+  resolveEncryptedOrStreamUrl,
+  saveEncryptedThumb,
+} from '../services/secureMediaCache';
 
 interface GiftVideoThumbnailProps {
   videoUrl: string;
+  previewImageUrl?: string;
+  fallbackImageUrl?: string;
   alt: string;
   className?: string;
-  /** Optional fallback preview image if the browser cannot decode the video frame. */
-  fallbackImageUrl?: string;
 }
 
-const thumbCache = new Map<string, string>();
-const failedUntilCache = new Map<string, number>();
+const inflightThumbs = new Map<string, Promise<string | null>>();
 
-type QueueJob = {
-  url: string;
-  resolve: (dataUrl: string | null) => void;
-};
+const MAX_CONCURRENT = 2;
+let activeExtractions = 0;
+const pendingQueue: Array<() => void> = [];
 
-const queue: QueueJob[] = [];
-let activeWorkers = 0;
-const MAX_CONCURRENT = 3;
-
-function getHiddenContainer(): HTMLElement | null {
-  if (typeof document === 'undefined') return null;
-  let el = document.getElementById('lametna-video-thumb-stage');
-  if (!el) {
-    el = document.createElement('div');
-    el.id = 'lametna-video-thumb-stage';
-    el.setAttribute('aria-hidden', 'true');
-    el.style.cssText =
-      'position:fixed;left:-9999px;top:0;width:2px;height:2px;overflow:hidden;opacity:0.01;pointer-events:none;z-index:-1;';
-    document.body.appendChild(el);
-  }
-  return el;
-}
-
-function runNext() {
-  while (activeWorkers < MAX_CONCURRENT && queue.length > 0) {
-    const job = queue.shift()!;
-    activeWorkers++;
-    extractSingleThumbnail(job.url)
-      .then((res) => {
-        if (res) {
-          thumbCache.set(job.url, res);
-          failedUntilCache.delete(job.url);
-        } else {
-          failedUntilCache.set(job.url, Date.now() + 25_000);
-        }
-        job.resolve(res);
-      })
-      .finally(() => {
-        activeWorkers--;
-        runNext();
-      });
+function pumpExtractionQueue() {
+  if (isGiftPlaybackBusy()) return;
+  while (activeExtractions < MAX_CONCURRENT && pendingQueue.length > 0) {
+    const next = pendingQueue.shift();
+    if (next) next();
   }
 }
 
-function enqueueThumbnailExtraction(url: string): Promise<string | null> {
-  if (thumbCache.has(url)) return Promise.resolve(thumbCache.get(url)!);
-  const blockedUntil = failedUntilCache.get(url) || 0;
-  if (blockedUntil > Date.now()) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    queue.push({ url, resolve });
-    runNext();
-  });
-}
+onGiftPlaybackIdle(() => {
+  pumpExtractionQueue();
+});
 
-function extractSingleThumbnail(rawUrl: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    const stage = getHiddenContainer();
-    const video = document.createElement('video');
-    video.crossOrigin = 'anonymous';
-    video.muted = true;
-    video.defaultMuted = true;
-    video.playsInline = true;
-    video.setAttribute('playsinline', '');
-    video.setAttribute('webkit-playsinline', '');
-    video.preload = 'auto';
-    video.style.cssText = 'width:2px;height:2px;display:block;';
-    if (stage) stage.appendChild(video);
-
-    let settled = false;
-    const finish = (out: string | null) => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timeoutId);
-      try {
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-        if (video.parentNode) video.parentNode.removeChild(video);
-      } catch {
-        // ignore cleanup errors
-      }
-      resolve(out);
-    };
-
-    const timeoutId = window.setTimeout(() => finish(null), 18000);
-
-    const captureCurrentFrame = (): string | null => {
-      try {
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
-        if (vw < 8 || vh < 8) return null;
-
-        const sampleW = Math.min(320, vw);
-        const sampleH = Math.max(8, Math.round((vh * sampleW) / vw));
-        const sampleCanvas = document.createElement('canvas');
-        sampleCanvas.width = sampleW;
-        sampleCanvas.height = sampleH;
-        const sCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
-        if (!sCtx) return null;
-        sCtx.drawImage(video, 0, 0, sampleW, sampleH);
-        const imgData = sCtx.getImageData(0, 0, sampleW, sampleH).data;
-
-        const layout = detectPackedAlphaLayout(imgData, sampleW, sampleH);
-        const outSide = 160;
-        const outCanvas = document.createElement('canvas');
-        outCanvas.width = outSide;
-        outCanvas.height = outSide;
-        const oCtx = outCanvas.getContext('2d');
-        if (!oCtx) return null;
-
-        if (layout) {
-          setCachedAlphaLayout(rawUrl, layout, sampleW, sampleH);
-          // Packed RGB + Alpha video: render ONLY colored RGB masked with alpha & auto-crop to artwork bounds
-          const scaleX = vw / sampleW;
-          const scaleY = vh / sampleH;
-          const rgbX = Math.round(layout.rgbX * scaleX);
-          const rgbY = Math.round(layout.rgbY * scaleY);
-          const rgbW = Math.max(1, Math.round(layout.rgbW * scaleX));
-          const rgbH = Math.max(1, Math.round(layout.rgbH * scaleY));
-          const alphaX = Math.round(layout.alphaX * scaleX);
-          const alphaY = Math.round(layout.alphaY * scaleY);
-          const alphaW = Math.max(1, Math.round(layout.alphaW * scaleX));
-          const alphaH = Math.max(1, Math.round(layout.alphaH * scaleY));
-
-          const workMax = 200;
-          const workScale = Math.min(workMax / rgbW, workMax / rgbH);
-          const ww = Math.max(1, Math.round(rgbW * workScale));
-          const wh = Math.max(1, Math.round(rgbH * workScale));
-
-          const rgbC = document.createElement('canvas');
-          rgbC.width = ww;
-          rgbC.height = wh;
-          const rCtx = rgbC.getContext('2d', { willReadFrequently: true });
-          const alphaC = document.createElement('canvas');
-          alphaC.width = ww;
-          alphaC.height = wh;
-          const aCtx = alphaC.getContext('2d', { willReadFrequently: true });
-          if (!rCtx || !aCtx) return null;
-
-          rCtx.drawImage(video, rgbX, rgbY, rgbW, rgbH, 0, 0, ww, wh);
-          aCtx.drawImage(video, alphaX, alphaY, alphaW, alphaH, 0, 0, ww, wh);
-
-          const rf = rCtx.getImageData(0, 0, ww, wh);
-          const af = aCtx.getImageData(0, 0, ww, wh);
-
-          let minX = ww;
-          let minY = wh;
-          let maxX = -1;
-          let maxY = -1;
-          let visiblePixels = 0;
-
-          for (let y = 0; y < wh; y++) {
-            for (let x = 0; x < ww; x++) {
-              const i = (y * ww + x) * 4;
-              const luma = 0.299 * af.data[i] + 0.587 * af.data[i + 1] + 0.114 * af.data[i + 2];
-              const t = Math.max(0, Math.min(1, (luma - 14) / (241 - 14)));
-              const finalA = Math.round(t * t * (3 - 2 * t) * 255);
-              rf.data[i + 3] = finalA;
-              if (finalA > 35) {
-                visiblePixels++;
-                if (x < minX) minX = x;
-                if (x > maxX) maxX = x;
-                if (y < minY) minY = y;
-                if (y > maxY) maxY = y;
-              }
-            }
-          }
-
-          // Skip nearly-empty intro/outro frames so the icon always shows the real gift artwork
-          if (visiblePixels < ww * wh * 0.03 || maxX <= minX || maxY <= minY) {
-            return null;
-          }
-
-          rCtx.putImageData(rf, 0, 0);
-
-          const padX = Math.round((maxX - minX + 1) * 0.08);
-          const padY = Math.round((maxY - minY + 1) * 0.08);
-          const cropX = Math.max(0, minX - padX);
-          const cropY = Math.max(0, minY - padY);
-          const cropW = Math.min(ww - cropX, maxX - minX + 1 + padX * 2);
-          const cropH = Math.min(wh - cropY, maxY - minY + 1 + padY * 2);
-
-          const fitScale = Math.min(outSide / cropW, outSide / cropH);
-          const dw = Math.max(1, Math.round(cropW * fitScale));
-          const dh = Math.max(1, Math.round(cropH * fitScale));
-          const dx = Math.round((outSide - dw) / 2);
-          const dy = Math.round((outSide - dh) / 2);
-
-          oCtx.clearRect(0, 0, outSide, outSide);
-          oCtx.drawImage(rgbC, cropX, cropY, cropW, cropH, dx, dy, dw, dh);
-          return outCanvas.toDataURL('image/png');
-        }
-
-        // Reject completely black intro frames for standard full-screen videos
-        let brightPixels = 0;
-        const step = 4 * 8;
-        let sampled = 0;
-        for (let i = 0; i < imgData.length; i += step) {
-          sampled++;
-          const lum = imgData[i] + imgData[i + 1] + imgData[i + 2];
-          if (lum > 45) brightPixels++;
-        }
-        if (sampled > 0 && brightPixels / sampled < 0.08) {
-          return null;
-        }
-
-        // Standard full-screen video: clean centered square cover crop
-        const srcSide = Math.min(vw, vh);
-        const sx = Math.round((vw - srcSide) / 2);
-        const sy = Math.round((vh - srcSide) / 2);
-        oCtx.drawImage(video, sx, sy, srcSide, srcSide, 0, 0, outSide, outSide);
-        return outCanvas.toDataURL('image/jpeg', 0.8);
-      } catch {
-        return null;
-      }
-    };
-
-    const seekPositions = [0.38, 0.55, 0.25, 0.7, 0.14];
-    let seekIdx = 0;
-
-    const trySeek = (idx: number) => {
-      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 4;
-      const target = Math.min(Math.max(0.35, dur * seekPositions[idx]), Math.max(0.2, dur - 0.12));
-      try {
-        video.currentTime = target;
-      } catch {
-        finish(null);
-      }
-    };
-
-    video.addEventListener('error', () => finish(null));
-    video.addEventListener('loadedmetadata', () => {
-      trySeek(0);
-    });
-    video.addEventListener('seeked', () => {
-      const dataUrl = captureCurrentFrame();
-      if (dataUrl) {
-        finish(dataUrl);
+function scheduleExtraction<T>(task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const run = () => {
+      if (isGiftPlaybackBusy()) {
+        pendingQueue.unshift(run);
         return;
       }
-      seekIdx++;
-      if (seekIdx < seekPositions.length) {
-        trySeek(seekIdx);
-      } else {
-        finish(null);
-      }
-    });
-
-    video.src = resolveProxiedMediaUrl(rawUrl);
-    video.load();
+      activeExtractions++;
+      task()
+        .then(resolve, reject)
+        .finally(() => {
+          activeExtractions--;
+          pumpExtractionQueue();
+        });
+    };
+    if (!isGiftPlaybackBusy() && activeExtractions < MAX_CONCURRENT) {
+      run();
+    } else {
+      pendingQueue.push(run);
+    }
   });
+}
+
+function measureFrameEnergy(data: Uint8ClampedArray): { nonZeroRatio: number; avgLuma: number } {
+  let nonZero = 0;
+  let lumaSum = 0;
+  const total = data.length / 4;
+  for (let i = 0; i < data.length; i += 16) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const luma = (r + g + b) / 3;
+    lumaSum += luma;
+    if (luma > 16) nonZero++;
+  }
+  const sampled = Math.max(1, Math.floor(total / 4));
+  return { nonZeroRatio: nonZero / sampled, avgLuma: lumaSum / sampled };
+}
+
+function encodeCompactCanvas(canvas: HTMLCanvasElement): string {
+  try {
+    const webp = canvas.toDataURL('image/webp', 0.82);
+    if (webp.startsWith('data:image/webp')) return webp;
+  } catch {
+    // fallback to png
+  }
+  return canvas.toDataURL('image/png');
+}
+
+function extractSingleThumbnail(videoUrl: string): Promise<string | null> {
+  const hot = getHotThumbSync(videoUrl);
+  if (hot) return Promise.resolve(hot);
+  const existing = inflightThumbs.get(videoUrl);
+  if (existing) return existing;
+
+  const promise = (async (): Promise<string | null> => {
+    // 1. Fast path: check encrypted IndexedDB thumbnail vault first (~4ms, ZERO video download!)
+    const fromVault = await getEncryptedThumb(videoUrl);
+    if (fromVault) return fromVault;
+
+    // 2. Otherwise extract once via bounded queue (automatically pauses during live gift playback)
+    return scheduleExtraction<string | null>(
+      () =>
+        new Promise<string | null>((resolve) => {
+          const video = document.createElement('video');
+          video.crossOrigin = 'anonymous';
+          video.muted = true;
+          video.defaultMuted = true;
+          video.playsInline = true;
+          video.setAttribute('playsinline', '');
+          video.setAttribute('webkit-playsinline', '');
+          video.preload = 'auto';
+
+          const proxied = resolveProxiedMediaUrl(videoUrl);
+          // If the full video is ALREADY decrypted in local cache, use the local blob: URL (0ms!)
+          const hotVideo = getHotMediaUrl(videoUrl);
+          let settled = false;
+          let retriedDirect = false;
+          let captured = false;
+
+          const cleanup = () => {
+            video.onloadedmetadata = null;
+            video.onloadeddata = null;
+            video.onseeked = null;
+            video.ontimeupdate = null;
+            video.onerror = null;
+            try {
+              video.pause();
+              video.removeAttribute('src');
+              video.load();
+            } catch {
+              // ignore
+            }
+          };
+
+          const finish = (dataUrl: string | null) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timeoutId);
+            cleanup();
+            if (dataUrl) {
+              void saveEncryptedThumb(videoUrl, dataUrl);
+            }
+            resolve(dataUrl);
+          };
+
+          const timeoutId = window.setTimeout(() => finish(null), 9000);
+
+          const captureCurrentFrame = (allowDarkFallback: boolean): boolean => {
+            if (settled || captured) return true;
+            const vw = video.videoWidth;
+            const vh = video.videoHeight;
+            if (!vw || !vh || video.readyState < 2) return false;
+
+            const sampleW = Math.min(280, vw);
+            const sampleH = Math.max(8, Math.round((vh * sampleW) / vw));
+            const srcCanvas = document.createElement('canvas');
+            srcCanvas.width = sampleW;
+            srcCanvas.height = sampleH;
+            const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+            if (!srcCtx) {
+              finish(null);
+              return true;
+            }
+
+            try {
+              srcCtx.drawImage(video, 0, 0, sampleW, sampleH);
+              const imgData = srcCtx.getImageData(0, 0, sampleW, sampleH).data;
+              const energy = measureFrameEnergy(imgData);
+
+              // Skip pure black fade-in frames if video can advance slightly
+              if (!allowDarkFallback && energy.nonZeroRatio < 0.03 && energy.avgLuma < 8) {
+                return false;
+              }
+
+              const detected = detectPackedAlphaLayout(imgData, sampleW, sampleH);
+              const outCanvas = document.createElement('canvas');
+              const outCtx = outCanvas.getContext('2d');
+              if (!outCtx) {
+                finish(null);
+                return true;
+              }
+
+              const TARGET = 152;
+              if (detected) {
+                const scaleX = vw / sampleW;
+                const scaleY = vh / sampleH;
+                setCachedAlphaLayout(
+                  videoUrl,
+                  {
+                    rgbX: Math.round(detected.rgbX * scaleX),
+                    rgbY: Math.round(detected.rgbY * scaleY),
+                    rgbW: Math.max(1, Math.round(detected.rgbW * scaleX)),
+                    rgbH: Math.max(1, Math.round(detected.rgbH * scaleY)),
+                    alphaX: Math.round(detected.alphaX * scaleX),
+                    alphaY: Math.round(detected.alphaY * scaleY),
+                    alphaW: Math.max(1, Math.round(detected.alphaW * scaleX)),
+                    alphaH: Math.max(1, Math.round(detected.alphaH * scaleY)),
+                    alphaFirst: detected.alphaFirst,
+                  },
+                  vw,
+                  vh,
+                );
+
+                const outW = TARGET;
+                const outH = Math.max(1, Math.round((detected.rgbH * outW) / Math.max(1, detected.rgbW)));
+                outCanvas.width = outW;
+                outCanvas.height = outH;
+
+                const rgbC = document.createElement('canvas');
+                rgbC.width = outW;
+                rgbC.height = outH;
+                const rgbCtx = rgbC.getContext('2d', { willReadFrequently: true });
+                const alphaC = document.createElement('canvas');
+                alphaC.width = outW;
+                alphaC.height = outH;
+                const alphaCtx = alphaC.getContext('2d', { willReadFrequently: true });
+                if (!rgbCtx || !alphaCtx) {
+                  finish(null);
+                  return true;
+                }
+
+                rgbCtx.drawImage(
+                  video,
+                  detected.rgbX * scaleX,
+                  detected.rgbY * scaleY,
+                  detected.rgbW * scaleX,
+                  detected.rgbH * scaleY,
+                  0,
+                  0,
+                  outW,
+                  outH,
+                );
+                alphaCtx.drawImage(
+                  video,
+                  detected.alphaX * scaleX,
+                  detected.alphaY * scaleY,
+                  detected.alphaW * scaleX,
+                  detected.alphaH * scaleY,
+                  0,
+                  0,
+                  outW,
+                  outH,
+                );
+
+                const rgbFrame = rgbCtx.getImageData(0, 0, outW, outH);
+                const alphaFrame = alphaCtx.getImageData(0, 0, outW, outH);
+                const rData = rgbFrame.data;
+                const aData = alphaFrame.data;
+                for (let i = 0; i < rData.length; i += 4) {
+                  const luma = 0.299 * aData[i] + 0.587 * aData[i + 1] + 0.114 * aData[i + 2];
+                  const t = Math.max(0, Math.min(1, (luma - 14) / (241 - 14)));
+                  rData[i + 3] = Math.round(t * t * (3 - 2 * t) * 255);
+                }
+                outCtx.putImageData(rgbFrame, 0, 0);
+                captured = true;
+                finish(encodeCompactCanvas(outCanvas));
+                return true;
+              }
+
+              // Non-alpha regular video thumbnail
+              if (energy.nonZeroRatio >= 0.08 && energy.avgLuma >= 14) {
+                setCachedNonAlpha(videoUrl);
+              }
+              const outW = TARGET;
+              const outH = Math.max(1, Math.round((vh * outW) / vw));
+              outCanvas.width = outW;
+              outCanvas.height = outH;
+              outCtx.drawImage(video, 0, 0, vw, vh, 0, 0, outW, outH);
+              captured = true;
+              finish(encodeCompactCanvas(outCanvas));
+              return true;
+            } catch {
+              finish(null);
+              return true;
+            }
+          };
+
+          let seekedOnce = false;
+
+          video.onloadedmetadata = () => {
+            if (settled) return;
+            const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 2;
+            const target = Math.min(Math.max(dur * 0.5, 0.8), Math.max(0.25, dur - 0.15));
+            if (!seekedOnce) {
+              seekedOnce = true;
+              try {
+                video.currentTime = target;
+              } catch {
+                // ignore
+              }
+            }
+            // CRITICAL for iOS Safari: briefly invoke muted play() so Safari actually decodes a frame!
+            const p = video.play();
+            if (p && typeof p.catch === 'function') {
+              p.catch(() => {});
+            }
+          };
+
+          video.onloadeddata = () => {
+            if (settled) return;
+            if (video.currentTime >= 0.2) {
+              captureCurrentFrame(false);
+            }
+          };
+
+          video.onseeked = () => {
+            if (settled) return;
+            if (!captureCurrentFrame(false)) {
+              // Advance playback briefly to find a bright frame
+              const p = video.play();
+              if (p && typeof p.catch === 'function') {
+                p.catch(() => {
+                  captureCurrentFrame(true);
+                });
+              }
+            }
+          };
+
+          video.ontimeupdate = () => {
+            if (settled) return;
+            if (video.currentTime >= 0.25) {
+              if (captureCurrentFrame(video.currentTime >= 1.2)) {
+                try {
+                  video.pause();
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          };
+
+          video.onerror = () => {
+            if (!retriedDirect && video.src !== videoUrl) {
+              retriedDirect = true;
+              video.src = videoUrl;
+              video.load();
+              return;
+            }
+            finish(null);
+          };
+
+          video.src = hotVideo || proxied;
+          video.load();
+          // Kick Safari decoder early
+          const p = video.play();
+          if (p && typeof p.catch === 'function') {
+            p.catch(() => {});
+          }
+        }),
+    );
+  })().finally(() => {
+    inflightThumbs.delete(videoUrl);
+  });
+
+  inflightThumbs.set(videoUrl, promise);
+  return promise;
 }
 
 /**
- * Automatically extracts and caches a crisp real icon thumbnail directly from a gift video.
- * For packed RGB+Alpha MP4s, it strips the grayscale matte completely, tight-crops the artwork,
- * and renders ONLY the colored gift icon on a transparent background.
+ * Renders an instant, crisp image icon for MP4 gifts:
+ * - Static Storage preview image (cached encrypted on-device) if available
+ * - Otherwise instant 0ms hit from encrypted local IndexedDB thumbnail vault
+ * - Otherwise extracts 1 compact frame reliably on both iOS Safari and Desktop and persists it encrypted forever.
  */
 export const GiftVideoThumbnail: React.FC<GiftVideoThumbnailProps> = ({
   videoUrl,
-  alt,
-  className = 'w-12 h-12 object-contain rounded-lg',
+  previewImageUrl,
   fallbackImageUrl,
+  alt,
+  className = 'w-12 h-12 object-contain',
 }) => {
-  const [src, setSrc] = useState<string | null>(() => thumbCache.get(videoUrl) || null);
-  const [done, setDone] = useState<boolean>(() => thumbCache.has(videoUrl));
+  const effectivePreviewUrl = previewImageUrl || fallbackImageUrl;
+  const [resolvedPreviewSrc, setResolvedPreviewSrc] = useState<string | null>(() => {
+    if (effectivePreviewUrl) {
+      return getHotMediaUrl(effectivePreviewUrl) || resolveProxiedMediaUrl(effectivePreviewUrl);
+    }
+    return null;
+  });
 
+  const [thumb, setThumb] = useState<string | null>(() =>
+    effectivePreviewUrl ? null : getHotThumbSync(videoUrl),
+  );
+
+  // Cache static preview image encrypted on-device
   useEffect(() => {
-    if (!videoUrl) return;
-    const cached = thumbCache.get(videoUrl);
-    if (cached) {
-      setSrc(cached);
-      setDone(true);
+    if (!effectivePreviewUrl) {
+      setResolvedPreviewSrc(null);
       return;
     }
-    setDone(false);
     let cancelled = false;
-    void enqueueThumbnailExtraction(videoUrl).then((dataUrl) => {
-      if (!cancelled) {
-        if (dataUrl) setSrc(dataUrl);
-        setDone(true);
+    const proxied = resolveProxiedMediaUrl(effectivePreviewUrl);
+    setResolvedPreviewSrc(getHotMediaUrl(effectivePreviewUrl) || proxied);
+
+    void resolveEncryptedOrStreamUrl(effectivePreviewUrl, proxied, undefined, true).then((res) => {
+      if (!cancelled && res.url) {
+        setResolvedPreviewSrc(res.url);
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [videoUrl]);
+  }, [effectivePreviewUrl]);
 
-  if (src) {
-    return <img src={src} alt={alt} className={className} />;
+  // Resolve or extract thumbnail when no static preview image exists
+  useEffect(() => {
+    if (effectivePreviewUrl || !videoUrl) return;
+    const hot = getHotThumbSync(videoUrl);
+    if (hot) {
+      setThumb(hot);
+      return;
+    }
+    let cancelled = false;
+    void extractSingleThumbnail(videoUrl).then((res) => {
+      if (!cancelled && res) setThumb(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [videoUrl, effectivePreviewUrl]);
+
+  if (effectivePreviewUrl && resolvedPreviewSrc) {
+    return (
+      <img
+        src={resolvedPreviewSrc}
+        alt={alt}
+        referrerPolicy="no-referrer"
+        loading="eager"
+        decoding="async"
+        className={className}
+      />
+    );
   }
 
-  if (done && fallbackImageUrl) {
-    return <img src={fallbackImageUrl} alt={alt} referrerPolicy="no-referrer" className={className} />;
+  if (thumb) {
+    return (
+      <img
+        src={thumb}
+        alt={alt}
+        decoding="async"
+        className={className}
+      />
+    );
   }
 
   return (
-    <div
-      className={`${className} bg-white/[0.06] ${done ? '' : 'animate-pulse'} flex items-center justify-center`}
-    >
-      <Gift className="w-5 h-5 text-amber-300/45" />
+    <div className="w-12 h-12 rounded-xl bg-white/[0.06] border border-amber-300/15 flex items-center justify-center">
+      <Gift className="w-5 h-5 text-amber-300/55" />
     </div>
   );
 };

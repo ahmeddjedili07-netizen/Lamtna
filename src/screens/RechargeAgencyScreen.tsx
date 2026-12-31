@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronRight,
   Clock,
@@ -6,7 +6,6 @@ import {
   DollarSign,
   History,
   Lock,
-  RefreshCw,
   ShieldCheck,
   Target,
   TrendingUp,
@@ -16,6 +15,7 @@ import {
   AlertCircle,
   CheckCircle2,
   XCircle,
+  UserCheck,
 } from 'lucide-react';
 import type {
   RechargeAgencyLedgerEntry,
@@ -24,19 +24,22 @@ import type {
   RechargeAgencyPublicState,
 } from '../types/rechargeAgency';
 import {
-  fetchAgencyStatus,
-  receiveAgencyTarget,
-  requestAgencyActivation,
-  requestAgencyWithdrawal,
-  sellAgencyCoins,
-} from '../utils/rechargeAgencyApi';
+  ensureOwnerRechargeAgencyInFirestore,
+  receiveAgencyTargetInFirestore,
+  requestAgencyActivationInFirestore,
+  requestAgencyWithdrawalInFirestore,
+  sellAgencyCoinsInFirestore,
+  subscribeUserAgencyState,
+} from '../lib/rechargeAgencyFirestore';
 import { formatCoins, formatUsd, generateRequestId } from '../utils/rechargeAgencyMath';
 import { GoldCoin3D } from '../components/LuxuryAssets';
 
 interface RechargeAgencyScreenProps {
   userId: string;
+  accountId?: string;
   userName: string;
-  onSyncCoinsFromAgency: (balance: number) => void;
+  isInfiniteCoins?: boolean;
+  onSyncCoinsFromAgency?: (balance: number) => void;
   onOpenAdmin: () => void;
   canOpenAdmin?: boolean;
   onToast: (msg: string) => void;
@@ -69,16 +72,17 @@ function formatDateTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-    d.getDate()
+    d.getDate(),
   ).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(
-    d.getMinutes()
+    d.getMinutes(),
   ).padStart(2, '0')}`;
 }
 
 export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
   userId,
+  accountId,
   userName,
-  onSyncCoinsFromAgency,
+  isInfiniteCoins = false,
   onOpenAdmin,
   canOpenAdmin = false,
   onToast,
@@ -91,7 +95,7 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
   const [section, setSection] = useState<AgencyMainSection>('charge');
   const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>('all');
 
-  // Task 1: Selling coins / recharging users
+  // Task 1: Selling coins / recharging users (24/7 instant delivery to Firestore wallet)
   const [recipientId, setRecipientId] = useState('');
   const [recipientName, setRecipientName] = useState('');
   const [sellCoinsInput, setSellCoinsInput] = useState('1000000');
@@ -112,32 +116,32 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
   const [selectedLevel, setSelectedLevel] = useState<RechargeAgencyLevel>(1);
   const [newAgencyName, setNewAgencyName] = useState(`وكالة ${userName}`);
 
-  const loadData = useCallback(async () => {
+  useEffect(() => {
     setLoading(true);
     setErrorMsg(null);
-    try {
-      const next = await fetchAgencyStatus(userId);
-      setData(next);
-      if (next.agency) {
-        onSyncCoinsFromAgency(next.agency.coinBalance);
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'تعذر الاتصال بالخادم');
-    } finally {
-      setLoading(false);
-    }
-  }, [userId, onSyncCoinsFromAgency]);
-
-  useEffect(() => {
-    loadData();
-  }, [loadData]);
-
-  const applyNewState = (next: RechargeAgencyPublicState) => {
-    setData(next);
-    if (next.agency) {
-      onSyncCoinsFromAgency(next.agency.coinBalance);
-    }
-  };
+    let ownerEnsured = false;
+    const unsub = subscribeUserAgencyState(
+      userId,
+      (next) => {
+        if (canOpenAdmin && !next.agency && !ownerEnsured) {
+          ownerEnsured = true;
+          void ensureOwnerRechargeAgencyInFirestore({
+            uid: userId,
+            accountId,
+            ownerName: userName,
+          });
+          return;
+        }
+        setData(next);
+        setLoading(false);
+      },
+      (err) => {
+        setErrorMsg(err.message || 'تعذر الاتصال بقاعدة البيانات');
+        setLoading(false);
+      },
+    );
+    return unsub;
+  }, [userId, accountId, userName, canOpenAdmin]);
 
   const handleRequestPackage = async () => {
     if (!newAgencyName.trim()) {
@@ -147,14 +151,14 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
     setBusy(true);
     setErrorMsg(null);
     try {
-      const res = await requestAgencyActivation({
+      const res = await requestAgencyActivationInFirestore({
         requestId: generateRequestId('act'),
         userId,
+        accountId,
         ownerName: userName,
         agencyName: newAgencyName.trim(),
         level: selectedLevel,
       });
-      applyNewState(res.state);
       onToast(res.message);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'تعذر إرسال الطلب';
@@ -169,27 +173,27 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
     e.preventDefault();
     const coinsAmount = Math.floor(Number(sellCoinsInput));
     if (!recipientId.trim() || !Number.isFinite(coinsAmount) || coinsAmount <= 0) {
-      onToast('يرجى إدخال معرّف المستخدم وعدد كوينز صحيح');
+      onToast('يرجى إدخال معرّف المستخدم (ID) وعدد كوينز صحيح');
       return;
     }
     setBusy(true);
     setErrorMsg(null);
     try {
-      const res = await sellAgencyCoins({
+      const res = await sellAgencyCoinsInFirestore({
         requestId: generateRequestId('sale'),
-        userId,
-        recipientId: recipientId.trim(),
-        recipientName: recipientName.trim() || `مستخدم ${recipientId.trim()}`,
+        agencyOwnerUid: userId,
+        recipientInput: recipientId.trim(),
+        recipientName: recipientName.trim() || undefined,
         coinsAmount,
         note: sellNote.trim() || undefined,
+        isOwnerInfinite: isInfiniteCoins,
       });
-      applyNewState(res.state);
       setRecipientId('');
       setRecipientName('');
       setSellNote('');
       onToast(res.message);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'تعذر إتمام عملية البيع';
+      const msg = err instanceof Error ? err.message : 'تعذر إتمام عملية الشحن';
       setErrorMsg(msg);
       onToast(msg);
     } finally {
@@ -207,15 +211,14 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
     setBusy(true);
     setErrorMsg(null);
     try {
-      const res = await receiveAgencyTarget({
+      const res = await receiveAgencyTargetInFirestore({
         requestId: generateRequestId('tgt'),
-        userId,
+        agencyOwnerUid: userId,
         senderId: targetSenderId.trim(),
         senderName: targetSenderName.trim() || `مرسل ${targetSenderId.trim()}`,
         coinsAmount,
         note: targetNote.trim() || undefined,
       });
-      applyNewState(res.state);
       setTargetSenderId('');
       setTargetSenderName('');
       setTargetNote('');
@@ -239,14 +242,13 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
     setBusy(true);
     setErrorMsg(null);
     try {
-      const res = await requestAgencyWithdrawal({
+      const res = await requestAgencyWithdrawalInFirestore({
         requestId: generateRequestId('wdr'),
-        userId,
+        agencyOwnerUid: userId,
         amountUsd,
         method: withdrawMethod,
         destination: withdrawDest.trim(),
       });
-      applyNewState(res.state);
       setWithdrawAmountUsd('');
       setWithdrawDest('');
       onToast(res.message);
@@ -263,8 +265,10 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
   const windowStatus = data?.windowStatus;
   const packages = data?.packages ?? [];
   const filteredLedger = (data?.ledger ?? []).filter((entry) =>
-    ledgerFilter === 'all' ? true : entry.type === ledgerFilter
+    ledgerFilter === 'all' ? true : entry.type === ledgerFilter,
   );
+
+  const canUseTargetAndWithdraw = Boolean(windowStatus?.isOpen || canOpenAdmin);
 
   const previewTargetUsd =
     data && Number(targetCoinsInput) > 0
@@ -300,15 +304,6 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={loadData}
-              disabled={loading}
-              aria-label="تحديث البيانات"
-              className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 flex items-center justify-center text-white/80 cursor-pointer"
-            >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-            </button>
             {canOpenAdmin && (
               <button
                 type="button"
@@ -322,13 +317,13 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
           </div>
         </header>
 
-        {/* Authoritative Server Time Window Banner */}
+        {/* Window & 24/7 Instant Sale Info Banner */}
         {windowStatus && (
           <div
             className={`rounded-2xl border p-4 mb-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
               windowStatus.isOpen
                 ? 'bg-emerald-950/55 border-emerald-400/45'
-                : 'bg-[#2A0E16]/75 border-rose-400/35'
+                : 'bg-[#171A32]/85 border-sky-400/35'
             }`}
           >
             <div className="flex items-start gap-3">
@@ -336,7 +331,7 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                 className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
                   windowStatus.isOpen
                     ? 'bg-emerald-500/20 border-emerald-300/40 text-emerald-300'
-                    : 'bg-rose-500/20 border-rose-300/40 text-rose-300'
+                    : 'bg-sky-500/20 border-sky-300/40 text-sky-300'
                 }`}
               >
                 {windowStatus.isOpen ? <Unlock className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
@@ -345,12 +340,13 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                 <p className="text-sm font-extrabold text-white flex items-center gap-2">
                   <span>
                     {windowStatus.isOpen
-                      ? 'فترة البيع والتارجت والسحب مفتوحة الآن'
-                      : 'فترة البيع والتارجت والسحب مغلقة حالياً'}
+                      ? 'بيع الكوينزات متاح 24/7 · فترة التارجت والسحب مفتوحة الآن'
+                      : 'بيع وشحن الكوينزات للمستخدمين متاح فوراً على مدار الساعة 24/7'}
                   </span>
                 </p>
                 <p className="text-xs text-white/75 mt-1">
-                  تقديم طلب إنشاء الوكالة متاح دائماً · أما البيع والتارجت والسحب فمتاحة يومي {windowStatus.allowedDaysAr} · {windowStatus.nextChangeLabelAr}
+                  الشحن بالآيدي الرقمي يصل فوراً لمحفظة المستلم · أما سحب الأرباح فمجدول يومي{' '}
+                  {windowStatus.allowedDaysAr} ({windowStatus.nextChangeLabelAr})
                 </p>
               </div>
             </div>
@@ -358,13 +354,13 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
             <div className="text-right sm:text-left shrink-0 bg-black/30 rounded-xl px-3.5 py-2 border border-white/10">
               <div className="flex items-center sm:justify-end gap-1.5 text-[11px] text-amber-200 font-bold">
                 <Clock className="w-3.5 h-3.5" />
-                <span>توقيت الخادم ({windowStatus.dayNameAr})</span>
+                <span>التوقيت المعتمد ({windowStatus.dayNameAr})</span>
               </div>
               <p className="text-xs font-extrabold text-white tabular-nums mt-0.5" dir="ltr">
                 {windowStatus.formattedLocalDateTime} · {windowStatus.timeZone}
               </p>
               <p className="text-[11px] text-white/65 tabular-nums mt-0.5">
-                {windowStatus.isOpen ? 'متبقٍ للإغلاق:' : 'متبقٍ للفتح:'}{' '}
+                {windowStatus.isOpen ? 'متبقٍ للإغلاق:' : 'متبقٍ لفترة التارجت:'}{' '}
                 {windowStatus.hoursUntilNextChange}س {windowStatus.minutesUntilNextChange}د
               </p>
             </div>
@@ -381,34 +377,36 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
 
         {loading && !data ? (
           <div className="py-24 text-center text-white/60 text-sm font-semibold">
-            جارٍ تحميل بيانات وكالة الشحن من الخادم...
+            جارٍ مزامنة بيانات وكالة الشحن...
           </div>
         ) : (
           <>
             {/* Agency Summary Cards (when active agency exists) */}
             {agency ? (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
-                {/* Unified Coin Wallet */}
+                {/* Agency Coin Stock */}
                 <div className="rounded-3xl bg-gradient-to-l from-[#2A1B05] via-[#1B1206] to-[#0E0D1D] border border-[#FFD700]/45 p-5 shadow-xl relative overflow-hidden">
                   <div className="flex items-center justify-between gap-3">
                     <div>
                       <div className="flex items-center gap-2 mb-1">
                         <Wallet className="w-4 h-4 text-[#FFD700]" />
                         <span className="text-xs font-bold text-amber-200/90">
-                          محفظة الوكيل الموحدة (الأساسي + البونص)
+                          رصيد وكالة الشحن (للبيع وشحن المستخدمين)
                         </span>
                       </div>
                       <p className="text-3xl sm:text-4xl font-extrabold text-[#FACC15] tabular-nums mt-1">
-                        {formatCoins(agency.coinBalance)}
+                        {isInfiniteCoins ? '∞' : formatCoins(agency.coinBalance)}
                       </p>
                       <p className="text-[11px] text-white/65 mt-2">
-                        رصيد واحد موحّد متاح بحرية للشحن، الهدايا، اللعب والشراء داخل التطبيق.
+                        {isInfiniteCoins
+                          ? 'رصيد مالك المنصة اللانهائي — محفوظ دائماً في السحابة لشحن أي مستخدم وإرسال الهدايا بلا حدود.'
+                          : 'محفوظ بشكل دائم ومتزامن مباشرةً مع محفظتك وصندوق الهدايا والمتجر.'}
                       </p>
                     </div>
                     <GoldCoin3D className="w-16 h-16 shrink-0" />
                   </div>
                   <div className="mt-4 pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-white/75 tabular-nums">
-                    <span>الحالة: {agency.status === 'active' ? 'نشطة' : 'موقوفة مؤقتاً'}</span>
+                    <span>الحالة: {agency.status === 'active' ? 'نشطة ✓' : 'موقوفة مؤقتاً'}</span>
                     <span>المستوى: Level {agency.level}</span>
                     <span>الباقات المؤكدة: {agency.totalPackagesPurchased}</span>
                   </div>
@@ -465,11 +463,11 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                       لم يتم تفعيل وكالة شحن لحسابك بعد
                     </h2>
                     <p className="text-xs text-white/70 mt-1">
-                      اختر باقة من المستويات الـ 7 المعتمدة لإرسال طلب تفعيل للإدارة (لا يُمنح أي رصيد قبل تأكيد الشراء)، أو افتح لوحة الإدارة لتفعيل الوكالة مباشرة.
+                      اختر باقة من المستويات الـ 7 المعتمدة لإرسال طلب تفعيل للإدارة (يحفظ نهائياً في قاعدة البيانات)، أو افتح لوحة الإدارة لتفعيل الوكالة مباشرةً.
                     </p>
                   </div>
-                  <div className="text-xs text-white/65 tabular-nums bg-black/30 px-3 py-2 rounded-xl border border-white/10 shrink-0">
-                    الحساب: {userName} · ID:{userId}
+                  <div className="text-xs text-white/75 tabular-nums bg-black/30 px-3 py-2 rounded-xl border border-white/10 shrink-0">
+                    الحساب: {userName} · ID: {accountId || userId.slice(0, 8)}
                   </div>
                 </div>
 
@@ -584,7 +582,7 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
               </div>
             )}
 
-            {/* Main 3-Section Navigation (Right: الشحن | Center: العمليات وسجل العمليات | Left: أرباحي) */}
+            {/* Main 3-Section Navigation */}
             {agency && (
               <>
                 <div className="grid grid-cols-3 gap-2.5 p-1.5 rounded-2xl bg-[#0D1429] border border-white/10 mb-6">
@@ -612,16 +610,14 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                   })}
                 </div>
 
-                {/* ====================================================== */}
-                {/* SECTION 1 (RIGHT): الشحن — STRICTLY 2 CORE AGENCY TASKS */}
-                {/* ====================================================== */}
+                {/* SECTION 1: الشحن */}
                 {section === 'charge' && (
                   <div className="space-y-6">
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-                      {/* Task 1: Selling Coins / Recharging Users */}
+                      {/* Task 1: Instant 24/7 Coin Delivery to Any User ID */}
                       <form
                         onSubmit={handleSellCoins}
-                        className="rounded-3xl bg-[#101830]/90 border border-sky-400/30 p-5 sm:p-6 space-y-4"
+                        className="rounded-3xl bg-[#101830]/90 border border-sky-400/35 p-5 sm:p-6 space-y-4"
                       >
                         <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/10">
                           <div className="flex items-center gap-2.5">
@@ -629,13 +625,23 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                               <Send className="w-5 h-5" />
                             </div>
                             <div>
-                              <h2 className="text-base font-extrabold text-white">بيع الكوينزات</h2>
-                              <p className="text-[11px] text-white/60">شحن أرصدة المستخدمين من محفظة الوكيل الموحدة</p>
+                              <h2 className="text-base font-extrabold text-white">بيع وشحن الكوينزات فوراً</h2>
+                              <p className="text-[11px] text-sky-200/75">يصل الكوينز فوراً لمحفظة المستلم (متاح 24/7)</p>
                             </div>
                           </div>
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-200 border border-sky-400/30">
-                            المهمة 1
-                          </span>
+                          {accountId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRecipientId(accountId);
+                                setRecipientName(userName);
+                              }}
+                              className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 text-sky-200 border border-sky-400/35 cursor-pointer shrink-0"
+                            >
+                              <UserCheck className="w-3 h-3" />
+                              <span>شحن لحسابي ({accountId})</span>
+                            </button>
+                          )}
                         </div>
 
                         <div className="grid grid-cols-2 gap-3">
@@ -645,18 +651,18 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                               type="text"
                               value={recipientId}
                               onChange={(e) => setRecipientId(e.target.value)}
-                              placeholder="مثال: 2447382"
+                              placeholder="مثال: 50910963"
                               maxLength={64}
                               className="w-full h-11 rounded-xl bg-black/40 border border-white/15 px-3 text-sm text-white tabular-nums focus:outline-none focus:border-sky-400"
                             />
                           </div>
                           <div>
-                            <label className="block text-xs font-bold text-white/75 mb-1">اسم المستخدم (اختياري)</label>
+                            <label className="block text-xs font-bold text-white/75 mb-1">اسم المستلم (اختياري)</label>
                             <input
                               type="text"
                               value={recipientName}
                               onChange={(e) => setRecipientName(e.target.value)}
-                              placeholder="اسم المستلم"
+                              placeholder="يُجلب تلقائياً من الآيدي"
                               maxLength={80}
                               className="w-full h-11 rounded-xl bg-black/40 border border-white/15 px-3 text-sm text-white focus:outline-none focus:border-sky-400"
                             />
@@ -707,14 +713,14 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
 
                         <button
                           type="submit"
-                          disabled={busy || agency.status !== 'active' || !windowStatus?.isOpen}
+                          disabled={busy || agency.status !== 'active'}
                           className="w-full h-12 rounded-xl bg-gradient-to-r from-sky-600 to-blue-600 hover:brightness-110 disabled:opacity-45 text-sm font-extrabold text-white cursor-pointer"
                         >
-                          {!windowStatus?.isOpen
-                            ? 'مغلق خارج يومي الاثنين والخميس'
+                          {busy
+                            ? 'جارٍ تحويل الكوينزات فوراً...'
                             : agency.status !== 'active'
                             ? 'الوكالة موقوفة'
-                            : 'تنفيذ شحن المستخدم'}
+                            : 'تنفيذ شحن المستخدم فوراً'}
                         </button>
                       </form>
 
@@ -730,7 +736,7 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                             </div>
                             <div>
                               <h2 className="text-base font-extrabold text-white">شراء واستقبال التارجت</h2>
-                              <p className="text-[11px] text-emerald-100/65">متاح يومي الاثنين والخميس فقط (00:00 – 00:00)</p>
+                              <p className="text-[11px] text-emerald-100/65">يومي الاثنين والخميس (وللإدارة في أي وقت)</p>
                             </div>
                           </div>
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-200 border border-emerald-400/30">
@@ -745,7 +751,7 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                               type="text"
                               value={targetSenderId}
                               onChange={(e) => setTargetSenderId(e.target.value)}
-                              placeholder="أدخل معرف المستخدم (UID)"
+                              placeholder="أدخل آيدي المستخدم"
                               maxLength={64}
                               className="w-full h-11 rounded-xl bg-black/40 border border-white/15 px-3 text-sm text-white tabular-nums focus:outline-none focus:border-emerald-400"
                             />
@@ -809,10 +815,10 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
 
                         <button
                           type="submit"
-                          disabled={busy || agency.status !== 'active' || !windowStatus?.isOpen}
+                          disabled={busy || agency.status !== 'active' || !canUseTargetAndWithdraw}
                           className="w-full h-12 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:brightness-110 disabled:opacity-45 text-sm font-extrabold text-white cursor-pointer"
                         >
-                          {!windowStatus?.isOpen
+                          {!canUseTargetAndWithdraw
                             ? 'مغلق خارج يومي الاثنين والخميس'
                             : agency.status !== 'active'
                             ? 'الوكالة موقوفة'
@@ -851,16 +857,14 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                   </div>
                 )}
 
-                {/* ====================================================== */}
-                {/* SECTION 2 (CENTER): العمليات وسجل العمليات الدائم        */}
-                {/* ====================================================== */}
+                {/* SECTION 2: السجل الدائم */}
                 {section === 'ledger' && (
                   <div className="rounded-3xl bg-[#0E1428]/95 border border-white/12 p-4 sm:p-6">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
                       <div>
                         <h2 className="text-base font-extrabold text-white">سجل العمليات الدائم</h2>
                         <p className="text-[11px] text-white/60">
-                          محفوظ دائماً ولا يختفي بعد انتهاء فترة التارجت ({filteredLedger.length} عملية)
+                          محفوظ دائماً في قاعدة البيانات ({filteredLedger.length} عملية)
                         </p>
                       </div>
                       <select
@@ -875,7 +879,6 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                         <option value="profit_credit">أرباح الوكالة</option>
                         <option value="admin_add">إضافة رصيد إداري</option>
                         <option value="admin_deduct">خصم رصيد إداري</option>
-                        <option value="wallet_spend">إنفاق داخل التطبيق</option>
                         <option value="withdrawal_request">طلبات السحب</option>
                       </select>
                     </div>
@@ -887,8 +890,8 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                     ) : (
                       <div className="space-y-2.5">
                         {filteredLedger.map((entry) => {
-                          const meta = LEDGER_LABELS[entry.type];
-                          const badge = STATUS_BADGE[entry.status];
+                          const meta = LEDGER_LABELS[entry.type] ?? { label: entry.type, color: 'text-white' };
+                          const badge = STATUS_BADGE[entry.status] ?? STATUS_BADGE.completed;
                           return (
                             <div
                               key={entry.id}
@@ -928,9 +931,7 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                   </div>
                 )}
 
-                {/* ====================================================== */}
-                {/* SECTION 3 (LEFT): أرباحي — مستقل تماماً بالدولار        */}
-                {/* ====================================================== */}
+                {/* SECTION 3: أرباحي */}
                 {section === 'profits' && (
                   <div className="space-y-5">
                     <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -947,13 +948,12 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                       ))}
                     </div>
 
-                    {/* Withdrawal Form (Monday & Thursday only, verified on server) */}
                     <form
                       onSubmit={handleRequestWithdrawal}
                       className="rounded-3xl bg-[#0B1C20]/90 border border-emerald-400/30 p-5 space-y-4"
                     >
                       <h2 className="text-base font-extrabold text-emerald-200">
-                        طلب سحب الأرباح (متاح يومي الاثنين والخميس فقط)
+                        طلب سحب الأرباح (USD)
                       </h2>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                         <div>
@@ -995,14 +995,13 @@ export const RechargeAgencyScreen: React.FC<RechargeAgencyScreenProps> = ({
                       </div>
                       <button
                         type="submit"
-                        disabled={busy || agency.status !== 'active' || !windowStatus?.isOpen || agency.availableProfitsUsd <= 0}
+                        disabled={busy || agency.status !== 'active' || !canUseTargetAndWithdraw || agency.availableProfitsUsd <= 0}
                         className="h-11 px-6 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 disabled:opacity-45 text-sm font-extrabold text-white cursor-pointer"
                       >
-                        {windowStatus?.isOpen ? 'إرسال طلب السحب' : 'السحب مغلق خارج الاثنين والخميس'}
+                        {canUseTargetAndWithdraw ? 'إرسال طلب السحب' : 'السحب مغلق خارج الاثنين والخميس'}
                       </button>
                     </form>
 
-                    {/* Profit Logs & Withdrawal History */}
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                       <div className="rounded-3xl bg-[#0D1426] border border-white/10 p-5">
                         <h3 className="text-sm font-extrabold text-white mb-3">سجل الأرباح</h3>

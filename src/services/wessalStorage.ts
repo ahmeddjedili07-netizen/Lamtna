@@ -1,5 +1,11 @@
 import { ref, listAll, getDownloadURL, type StorageReference } from 'firebase/storage';
 import { storage } from '../lib/firebase';
+import {
+  enqueueEncryptedMediaPrefetch,
+  getHotCatalogSync,
+  loadEncryptedCatalog,
+  saveEncryptedCatalog,
+} from './secureMediaCache';
 
 export type WessalAssetKind = 'image' | 'video' | 'svga' | 'audio' | 'other';
 
@@ -566,13 +572,134 @@ export async function probeWessalCandidates(candidates: string[]): Promise<Wessa
   return last;
 }
 
+const storeSectionMemoryCache = new Map<string, WessalFolderListing>();
+const storeSectionInflight = new Map<string, Promise<WessalFolderListing>>();
+
+export function getCachedStoreSectionSync(sectionId: string): WessalFolderListing | null {
+  return (
+    storeSectionMemoryCache.get(sectionId) ??
+    getHotCatalogSync<WessalFolderListing>(`store_sec_v2_${sectionId}`)
+  );
+}
+
+export async function loadCachedStoreSection(sectionId: string): Promise<WessalFolderListing | null> {
+  const mem = storeSectionMemoryCache.get(sectionId);
+  if (mem) return mem;
+  const cached = await loadEncryptedCatalog<WessalFolderListing>(`store_sec_v2_${sectionId}`);
+  if (cached && cached.items.length > 0) {
+    storeSectionMemoryCache.set(sectionId, cached);
+    return cached;
+  }
+  return null;
+}
+
+/**
+ * Automatically probes store section candidates AND recursively flattens ALL nested subfolders
+ * (such as `v1/`, `v2/`, etc.) so the Store displays real items directly without ever showing
+ * intermediate folder cards like "v1".
+ */
+export async function fetchWessalStoreSectionFlattened(
+  sectionId: string,
+  candidates: string[],
+  forceRefresh = false,
+): Promise<WessalFolderListing> {
+  if (!forceRefresh) {
+    const inflight = storeSectionInflight.get(sectionId);
+    if (inflight) return inflight;
+  }
+
+  const job = (async (): Promise<WessalFolderListing> => {
+    const rootRes = await probeWessalCandidates(candidates);
+    if (rootRes.status !== 'ok') {
+      return { ...rootRes, folders: [] };
+    }
+
+    const collectedItems: WessalStorageItem[] = [];
+    const seenPaths = new Set<string>();
+    const visitedFolders = new Set<string>();
+
+    const addItems = (items: WessalStorageItem[]) => {
+      for (const item of items) {
+        if (item.kind === 'other' || item.kind === 'audio') continue;
+        if (seenPaths.has(item.fullPath)) continue;
+        seenPaths.add(item.fullPath);
+        collectedItems.push(item);
+      }
+    };
+
+    const traverse = async (listing: WessalFolderListing, depth: number): Promise<void> => {
+      addItems(listing.items);
+      if (depth >= 4 || listing.folders.length === 0) return;
+
+      const nextFolders = listing.folders.filter((f) => {
+        const clean = f.fullPath.replace(/^\/+|\/+$/g, '');
+        if (visitedFolders.has(clean)) return false;
+        visitedFolders.add(clean);
+        return true;
+      });
+
+      await runWithConcurrency(
+        nextFolders.map((folder) => async () => {
+          const sub = await listWessalFolder(folder.fullPath);
+          if (sub.status === 'ok') {
+            await traverse(sub, depth + 1);
+          }
+        }),
+        5,
+      );
+    };
+
+    visitedFolders.add(rootRes.path.replace(/^\/+|\/+$/g, ''));
+    await traverse(rootRes, 0);
+
+    const flattened: WessalFolderListing = {
+      path: rootRes.path,
+      folders: [], // Always flattened: never expose v1 or raw subfolders in Store UI
+      items: collectedItems,
+      status: collectedItems.length > 0 ? 'ok' : 'empty',
+    };
+
+    if (flattened.items.length > 0) {
+      storeSectionMemoryCache.set(sectionId, flattened);
+      void saveEncryptedCatalog(`store_sec_v2_${sectionId}`, flattened);
+    }
+    return flattened;
+  })();
+
+  storeSectionInflight.set(sectionId, job);
+  try {
+    return await job;
+  } finally {
+    storeSectionInflight.delete(sectionId);
+  }
+}
+
 export async function fetchWessalRoomBackgrounds(): Promise<WessalFolderListing> {
-  return probeWessalCandidates([
+  const cached = await loadEncryptedCatalog<WessalFolderListing>('room_bgs_v1');
+  if (cached && cached.items.length > 0) {
+    // Silent background refresh
+    void probeWessalCandidates([
+      'assets/room_backgrounds',
+      'package_backgrounds',
+      'Package_Backgrounds',
+      'backgrounds',
+    ]).then((fresh) => {
+      if (fresh.status === 'ok' && fresh.items.length > 0) {
+        void saveEncryptedCatalog('room_bgs_v1', fresh);
+      }
+    });
+    return cached;
+  }
+  const fresh = await probeWessalCandidates([
     'assets/room_backgrounds',
     'package_backgrounds',
     'Package_Backgrounds',
     'backgrounds',
   ]);
+  if (fresh.status === 'ok' && fresh.items.length > 0) {
+    void saveEncryptedCatalog('room_bgs_v1', fresh);
+  }
+  return fresh;
 }
 
 function classifyGiftCategory(folderName: string): GiftCategoryId {
@@ -774,7 +901,7 @@ function groupGiftItemsBySubfolder(
   return out;
 }
 
-export async function fetchWessalGifts(): Promise<{
+export interface WessalGiftsResult {
   status: 'ok' | 'empty' | 'unauthorized' | 'error';
   legendaryItems: WessalStorageItem[];
   standardItems: WessalStorageItem[];
@@ -783,7 +910,45 @@ export async function fetchWessalGifts(): Promise<{
   blockedPaths: string[];
   legendaryScanReport: LegendaryScanReport;
   errorMessage?: string;
-}> {
+}
+
+const GIFTS_CATALOG_CACHE_KEY = 'wessal_gifts_v2';
+let memoryGiftsCache: WessalGiftsResult | null = null;
+let inflightGiftsFetch: Promise<WessalGiftsResult> | null = null;
+
+export function getCachedWessalGiftsSync(): WessalGiftsResult | null {
+  return memoryGiftsCache ?? getHotCatalogSync<WessalGiftsResult>(GIFTS_CATALOG_CACHE_KEY);
+}
+
+export async function loadCachedWessalGifts(): Promise<WessalGiftsResult | null> {
+  if (memoryGiftsCache) return memoryGiftsCache;
+  const cached = await loadEncryptedCatalog<WessalGiftsResult>(GIFTS_CATALOG_CACHE_KEY);
+  if (cached && cached.status === 'ok') {
+    memoryGiftsCache = cached;
+    return cached;
+  }
+  return null;
+}
+
+export async function fetchWessalGifts(forceRefresh = false): Promise<WessalGiftsResult> {
+  if (!forceRefresh && inflightGiftsFetch) {
+    return inflightGiftsFetch;
+  }
+  const run = fetchWessalGiftsInternal();
+  inflightGiftsFetch = run;
+  try {
+    const res = await run;
+    if (res.status === 'ok' && (res.legendaryItems.length > 0 || res.standardItems.length > 0)) {
+      memoryGiftsCache = res;
+      void saveEncryptedCatalog(GIFTS_CATALOG_CACHE_KEY, res);
+    }
+    return res;
+  } finally {
+    inflightGiftsFetch = null;
+  }
+}
+
+async function fetchWessalGiftsInternal(): Promise<WessalGiftsResult> {
   const rawCategories: Record<GiftCategoryId, WessalStorageItem[]> = {
     legendary: [],
     countries: [],
@@ -922,6 +1087,10 @@ export async function fetchWessalGifts(): Promise<{
   // Always also probe known explicit paths (handles rules that disallow root listing)
   const fallbackJobs: Array<{ path: string; cat: GiftCategoryId }> = [
     { path: 'gifts/legenadry', cat: 'legendary' },
+    { path: 'gifts/icons', cat: 'normal' },
+    { path: 'gifts/images', cat: 'normal' },
+    { path: 'gifts/thumbs', cat: 'normal' },
+    { path: 'gift_icons', cat: 'normal' },
     { path: 'gifts', cat: 'normal' },
     { path: 'Gift', cat: 'normal' },
     { path: 'Gifts', cat: 'normal' },
@@ -980,8 +1149,54 @@ export async function fetchWessalGifts(): Promise<{
     await runWithConcurrency(directTasks, 6);
   }
 
+  // Build a cross-folder image icon index so standalone .png/.webp/.jpg icons anywhere in gifts/
+  // automatically attach as previewUrl to legendary & standard video gifts (instant image icons!)
+  const iconLookupByKey = new Map<string, string>();
+  const allRawItems = [
+    ...rawCategories.legendary,
+    ...rawCategories.normal,
+    ...rawCategories.countries,
+    ...rawCategories.custom,
+    ...rawCategories.girls,
+    ...rawCategories.love,
+    ...rawCategories.lucky,
+    ...rawCategories.occasions,
+  ];
+  for (const item of allRawItems) {
+    if (item.kind !== 'image') continue;
+    const spec =
+      item.legendarySpec ||
+      matchLegendaryGift(item.name) ||
+      matchLegendaryGift(item.folderName || '') ||
+      matchLegendaryGift(item.fullPath);
+    if (spec && !iconLookupByKey.has(`spec:${spec.key}`)) {
+      iconLookupByKey.set(`spec:${spec.key}`, item.url);
+    }
+    const baseKey = normalizeGiftKey(item.name.replace(/\.[^/.]+$/, ''));
+    if (baseKey && !iconLookupByKey.has(`name:${baseKey}`)) {
+      iconLookupByKey.set(`name:${baseKey}`, item.url);
+    }
+    if (item.folderName) {
+      const fKey = normalizeGiftKey(item.folderName);
+      if (fKey && !iconLookupByKey.has(`name:${fKey}`)) {
+        iconLookupByKey.set(`name:${fKey}`, item.url);
+      }
+    }
+  }
+
+  const attachMatchedPreview = (item: WessalStorageItem): WessalStorageItem => {
+    if (item.previewUrl || item.kind === 'image') return item;
+    const spec = item.legendarySpec || matchLegendaryGift(item.folderName || '') || matchLegendaryGift(item.name);
+    const bySpec = spec ? iconLookupByKey.get(`spec:${spec.key}`) : undefined;
+    const byFolder = item.folderName ? iconLookupByKey.get(`name:${normalizeGiftKey(item.folderName)}`) : undefined;
+    const byName = iconLookupByKey.get(`name:${normalizeGiftKey(item.name.replace(/\.[^/.]+$/, ''))}`);
+    const matched = bySpec || byFolder || byName;
+    if (!matched) return item;
+    return { ...item, previewUrl: matched, previewKind: 'image' };
+  };
+
   // Group every category cleanly by subfolder so e.g. country/Algeria/video.mp4 => 1 gift labeled "الجزائر"
-  const rawGroupedLegendary = groupGiftItemsBySubfolder('legendary', rawCategories.legendary);
+  const rawGroupedLegendary = groupGiftItemsBySubfolder('legendary', rawCategories.legendary).map(attachMatchedPreview);
   const rankKind = (k: WessalAssetKind) => (k === 'video' ? 3 : k === 'svga' ? 2 : k === 'image' ? 1 : 0);
   const legendaryByKey = new Map<string, WessalStorageItem>();
   for (const item of rawGroupedLegendary) {
@@ -1080,4 +1295,83 @@ export async function fetchWessalVipAssets(level: number): Promise<WessalFolderL
     `vip/vip_${level}`,
     `VIP/VIP ${level}`,
   ]);
+}
+
+const WESSAL_MEDIA_PREFIX =
+  'https://firebasestorage.googleapis.com/v0/b/wisallive-ee1d3.firebasestorage.app/o/';
+
+function toProxyMediaUrl(rawUrl: string): string {
+  if (rawUrl.startsWith(WESSAL_MEDIA_PREFIX)) {
+    return `/api/storage-media?url=${encodeURIComponent(rawUrl)}`;
+  }
+  return rawUrl;
+}
+
+function toProxySvgaUrl(rawUrl: string): string {
+  if (rawUrl.startsWith(WESSAL_MEDIA_PREFIX)) {
+    return `/api/storage-svga?url=${encodeURIComponent(rawUrl)}`;
+  }
+  return rawUrl;
+}
+
+let globalSyncStarted = false;
+
+/**
+ * Silent global app pre-sync run once on boot:
+ * - Hydrates Gifts & all Store sections immediately from encrypted IndexedDB cache.
+ * - Refreshes fresh listings in the background so opening Gifts or Store NEVER shows "جاري التحميل".
+ * - Background-caches top legendary gift media & audio encrypted on-device for 0ms instant send.
+ */
+export function startGlobalAppPreSync(): void {
+  if (globalSyncStarted || typeof window === 'undefined') return;
+  globalSyncStarted = true;
+
+  void (async () => {
+    // 1. Hydrate gifts from encrypted cache first (takes <5ms)
+    await loadCachedWessalGifts();
+
+    // 2. Hydrate primary Store sections from encrypted cache first
+    await Promise.all(
+      WESSAL_STORE_SECTIONS.slice(0, 4).map((sec) => loadCachedStoreSection(sec.id)),
+    );
+
+    // 3. Refresh gifts catalog from Firebase Storage & encrypt top legendary gifts locally
+    const giftsRes = await fetchWessalGifts();
+    if (giftsRes.status === 'ok' && giftsRes.legendaryItems.length > 0) {
+      // Prefetch the top 8 primary legendary gifts (Iron Man, Rocket, Billionaire Car, Simba, Lion, Space Ship, Super Ship, Cobra)
+      const topGifts = giftsRes.legendaryItems.slice(0, 8);
+      for (const g of topGifts) {
+        if (g.previewUrl) {
+          enqueueEncryptedMediaPrefetch(g.previewUrl, toProxyMediaUrl(g.previewUrl), 'image/png', false);
+        }
+        if (g.audioUrl) {
+          enqueueEncryptedMediaPrefetch(g.audioUrl, toProxyMediaUrl(g.audioUrl), 'audio/mpeg', false);
+        }
+        if (g.kind === 'video') {
+          enqueueEncryptedMediaPrefetch(g.url, toProxyMediaUrl(g.url), 'video/mp4', false);
+        } else if (g.kind === 'svga') {
+          enqueueEncryptedMediaPrefetch(g.url, toProxySvgaUrl(g.url), 'application/octet-stream', false);
+        }
+      }
+    }
+
+    // 4. Silently pre-sync & flatten all Store sections (frames, entries, relationships, waves, etc.)
+    await runWithConcurrency(
+      WESSAL_STORE_SECTIONS.map((sec) => async () => {
+        const listing = await fetchWessalStoreSectionFlattened(sec.id, sec.candidates);
+        // Encrypt first few frames & waves locally for instant preview
+        for (const item of listing.items.slice(0, 6)) {
+          if (item.kind === 'svga') {
+            enqueueEncryptedMediaPrefetch(item.url, toProxySvgaUrl(item.url), 'application/octet-stream', false);
+          } else if (item.kind === 'image') {
+            enqueueEncryptedMediaPrefetch(item.url, toProxyMediaUrl(item.url), undefined, false);
+          }
+        }
+      }),
+      2,
+    );
+
+    // 5. Warm room backgrounds catalog
+    await fetchWessalRoomBackgrounds();
+  })();
 }

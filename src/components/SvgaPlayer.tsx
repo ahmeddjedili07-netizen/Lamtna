@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { FileCode2, Loader2, RotateCw } from 'lucide-react';
 import SVGA from 'svgaplayerweb';
+import {
+  getHotMediaUrl,
+  resolveEncryptedOrStreamUrl,
+} from '../services/secureMediaCache';
 
 interface SvgaPlayerProps {
   url: string;
@@ -8,6 +12,9 @@ interface SvgaPlayerProps {
   loops?: number;
   contentMode?: 'Fill' | 'AspectFill' | 'AspectFit';
   alt?: string;
+  hideLoader?: boolean;
+  fullResolution?: boolean;
+  onReady?: () => void;
   onFinished?: () => void;
 }
 
@@ -37,8 +44,7 @@ function getSvgaRuntime(): typeof SVGA {
 
 /**
  * Renders animated .svga assets inline on a canvas using svgaplayerweb.
- * Fixes aspect-ratio squishing and tall card stretching by preserving exact
- * native videoSize aspect ratio inside any parent container.
+ * Uses encrypted local device cache (IndexedDB + AES-GCM) for 0ms repeat loads.
  */
 export const SvgaPlayer: React.FC<SvgaPlayerProps> = ({
   url,
@@ -46,24 +52,29 @@ export const SvgaPlayer: React.FC<SvgaPlayerProps> = ({
   loops = 0,
   contentMode = 'AspectFit',
   alt = 'SVGA',
+  hideLoader = false,
+  fullResolution = false,
+  onReady,
   onFinished,
 }) => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const onReadyRef = useRef(onReady);
   const onFinishedRef = useRef(onFinished);
+  onReadyRef.current = onReady;
   onFinishedRef.current = onFinished;
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [retryKey, setRetryKey] = useState(0);
-  const [aspectRatio, setAspectRatio] = useState<string>('1 / 1');
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !url) return;
+    const stageEl = stageRef.current;
+    if (!stageEl || !url) return;
 
     let cancelled = false;
     setStatus('loading');
+    stageEl.innerHTML = '';
 
     const svga = getSvgaRuntime();
-    const player = new svga.Player(canvas);
+    const player = new svga.Player(stageEl as unknown as string);
     const parser = new svga.Parser();
     player.loops = loops;
     player.clearsAfterStop = false;
@@ -73,92 +84,111 @@ export const SvgaPlayer: React.FC<SvgaPlayerProps> = ({
       if (!cancelled) onFinishedRef.current?.();
     });
 
+    const triggerResize = () => {
+      try {
+        const internal = player as unknown as { _resize?: () => void };
+        internal._resize?.();
+      } catch {
+        // Ignore resize errors
+      }
+    };
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        if (!cancelled) triggerResize();
+      });
+      resizeObserver.observe(stageEl);
+    }
+
     const proxiedUrl = resolvePlayableSvgaUrl(url);
     const hasDistinctFallback = proxiedUrl !== url;
 
-    const loadUrl = (targetUrl: string, canFallback: boolean) => {
+    const loadUrl = (targetUrl: string, fallbackUrl: string | null) => {
       parser.load(
         targetUrl,
         (videoItem) => {
           if (cancelled) return;
           try {
-            const rawW = Number(videoItem.videoSize?.width) || 300;
-            const rawH = Number(videoItem.videoSize?.height) || 300;
-            // Use a square backing buffer with AspectFit when ratio is extreme (> 2:1)
-            // so frames never squash into a thin horizontal strip inside avatar/card slots.
-            const ratio = rawW / Math.max(1, rawH);
-            let bufW: number;
-            let bufH: number;
-            if (ratio > 1.8 || ratio < 0.55) {
-              const side = 360;
-              bufW = side;
-              bufH = side;
-              setAspectRatio('1 / 1');
-            } else {
-              const scale = Math.min(480 / Math.max(rawW, rawH), 1.5);
-              bufW = Math.max(120, Math.round(rawW * scale));
-              bufH = Math.max(120, Math.round(rawH * scale));
-              setAspectRatio(`${bufW} / ${bufH}`);
-            }
-            canvas.width = bufW;
-            canvas.height = bufH;
             player.setVideoItem(videoItem);
-            player.setContentMode('AspectFit');
+            player.setContentMode(contentMode);
+            triggerResize();
             player.startAnimation();
+            requestAnimationFrame(() => {
+              if (!cancelled) triggerResize();
+            });
             setStatus('ready');
+            onReadyRef.current?.();
           } catch {
-            if (canFallback) {
-              loadUrl(url, false);
+            if (fallbackUrl) {
+              loadUrl(fallbackUrl, fallbackUrl !== url ? url : null);
             } else {
               setStatus('error');
+              onReadyRef.current?.();
             }
           }
         },
         () => {
           if (cancelled) return;
-          if (canFallback) {
-            loadUrl(url, false);
+          if (fallbackUrl) {
+            loadUrl(fallbackUrl, fallbackUrl !== url ? url : null);
           } else {
             setStatus('error');
+            onReadyRef.current?.();
           }
         },
       );
     };
 
-    loadUrl(proxiedUrl, hasDistinctFallback);
+    const hot = getHotMediaUrl(url);
+    if (hot) {
+      loadUrl(hot, proxiedUrl);
+    } else {
+      void resolveEncryptedOrStreamUrl(url, proxiedUrl, 'application/octet-stream', true).then(
+        (resolved) => {
+          if (cancelled) return;
+          const nextFallback = resolved.fromCache
+            ? proxiedUrl
+            : hasDistinctFallback
+              ? url
+              : null;
+          loadUrl(resolved.url, nextFallback);
+        },
+      );
+    }
 
     return () => {
       cancelled = true;
+      resizeObserver?.disconnect();
       try {
         player.stopAnimation(true);
         player.clear();
       } catch {
-        // Ignore teardown errors on unmounted canvas
+        // Ignore teardown errors on unmounted container
       }
+      stageEl.innerHTML = '';
     };
-  }, [url, loops, contentMode, retryKey]);
+  }, [url, loops, contentMode, fullResolution, retryKey]);
 
   return (
     <div
-      className={`relative flex items-center justify-center overflow-hidden ${className}`}
+      className={`relative overflow-hidden ${className}`}
       aria-label={alt}
     >
-      <canvas
-        ref={canvasRef}
-        width={300}
-        height={300}
-        style={{ aspectRatio }}
-        className={`max-w-full max-h-full w-auto h-auto object-contain block ${
+      <div
+        ref={stageRef}
+        dir="ltr"
+        className={`relative w-full h-full [&_canvas]:!max-w-none [&_canvas]:!max-h-none [&_canvas]:!w-auto [&_canvas]:!h-auto [&_canvas]:absolute [&_canvas]:top-0 [&_canvas]:left-0 ${
           status === 'ready' ? 'opacity-100' : 'opacity-0'
         } transition-opacity duration-200`}
       />
-      {status === 'loading' && (
+      {status === 'loading' && !hideLoader && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-amber-200/80">
           <Loader2 className="w-5 h-5 animate-spin" />
           <span className="text-[10px] font-mono">SVGA</span>
         </div>
       )}
-      {status === 'error' && (
+      {status === 'error' && !hideLoader && (
         <button
           type="button"
           onClick={(e) => {

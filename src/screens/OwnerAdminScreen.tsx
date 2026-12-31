@@ -21,6 +21,8 @@ import {
   Building2,
   ExternalLink,
   Sparkles,
+  Tag,
+  Gift,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { FIREBASE_DATABASE_ID, FIREBASE_PROJECT_ID } from '../lib/firebase';
@@ -53,6 +55,8 @@ import {
 } from '../lib/appFirestore';
 import { CountryFlag } from '../components/LuxuryAssets';
 import { OwnerLuckyGiftsTab } from '../components/OwnerLuckyGiftsTab';
+import { OwnerPricingTab } from '../components/OwnerPricingTab';
+import { OwnerBonusControlTab } from '../components/OwnerBonusControlTab';
 
 interface OwnerAdminScreenProps {
   firebaseUser: User | null;
@@ -63,7 +67,7 @@ interface OwnerAdminScreenProps {
   onBack: () => void;
 }
 
-type AdminTab = 'users' | 'orders' | 'rooms' | 'lucky' | 'access' | 'firebase';
+type AdminTab = 'users' | 'orders' | 'rooms' | 'bonus' | 'pricing' | 'lucky' | 'access' | 'firebase';
 
 export const OwnerAdminScreen: React.FC<OwnerAdminScreenProps> = ({
   firebaseUser,
@@ -290,7 +294,11 @@ export const OwnerAdminScreen: React.FC<OwnerAdminScreenProps> = ({
             { id: 'orders' as const, label: `طلبات الشحن (${pendingOrdersCount})`, icon: Coins },
             { id: 'rooms' as const, label: 'الغرف', icon: Radio },
             ...(isVerifiedOwner
-              ? [{ id: 'lucky' as const, label: 'هدايا الحظ', icon: Sparkles }]
+              ? [
+                  { id: 'bonus' as const, label: 'وحدة تحكم البونص', icon: Gift },
+                  { id: 'pricing' as const, label: 'الأسعار', icon: Tag },
+                  { id: 'lucky' as const, label: 'هدايا الحظ', icon: Sparkles },
+                ]
               : []),
             { id: 'access' as const, label: 'الصلاحيات والوكالة', icon: Settings },
             { id: 'firebase' as const, label: 'ربط Firebase', icon: Database },
@@ -518,8 +526,19 @@ export const OwnerAdminScreen: React.FC<OwnerAdminScreenProps> = ({
                           type="button"
                           onClick={async () => {
                             try {
-                              await approveRechargeOrder(ord);
-                              onToast('تم اعتماد الطلب وإضافة الكوينز ونقاط VIP للمستخدم.');
+                              const res = await approveRechargeOrder(ord);
+                              const msgs: string[] = ['تم اعتماد الطلب'];
+                              if (res.bonusCoins > 0) {
+                                msgs.push(`+${res.bonusCoins.toLocaleString('en-US')} كوينز (${res.bonusPercent}%)`);
+                              }
+                              if (res.bonusVipPoints > 0) {
+                                msgs.push(`+${res.bonusVipPoints.toLocaleString('en-US')} VIP (${res.bonusVipPercent}%)`);
+                              }
+                              onToast(
+                                msgs.length > 1
+                                  ? `${msgs.join(' · ')} بنجاح.`
+                                  : 'تم اعتماد الطلب وإضافة الكوينز ونقاط VIP للمستخدم.'
+                              );
                             } catch {
                               onToast('تعذر اعتماد الطلب.');
                             }
@@ -603,6 +622,26 @@ export const OwnerAdminScreen: React.FC<OwnerAdminScreenProps> = ({
               ))
             )}
           </div>
+        )}
+
+        {/* Tab 30: Owner-Only Bonus Control Unit (Recharge Coins + VIP Points) */}
+        {tab === 'bonus' && isVerifiedOwner && (
+          <OwnerBonusControlTab
+            firebaseUser={firebaseUser}
+            isVerifiedOwner={isVerifiedOwner}
+            onToast={onToast}
+          />
+        )}
+
+        {/* Tab 3a: Owner-Only Organized Pricing Panel */}
+        {tab === 'pricing' && isVerifiedOwner && (
+          <OwnerPricingTab
+            firebaseUser={firebaseUser}
+            isVerifiedOwner={isVerifiedOwner}
+            onOpenLuckyTab={() => setTab('lucky')}
+            onOpenBonusTab={() => setTab('bonus')}
+            onToast={onToast}
+          />
         )}
 
         {/* Tab 3b: Owner-Only Lucky Gifts Control Panel */}

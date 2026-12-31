@@ -15,6 +15,7 @@ export type ScreenRoute =
   | { name: 'language' }
   | { name: 'myEvents' }
   | { name: 'shop' }
+  | { name: 'myBag' }
   | { name: 'medals' }
   | { name: 'agency' }
   | { name: 'rechargeAgency' }
@@ -22,7 +23,7 @@ export type ScreenRoute =
   | { name: 'ownerAdmin' }
   | { name: 'ownerManagement' }
   | { name: 'search' }
-  | { name: 'userList'; kind: 'following' | 'followers' | 'friends' | 'visitors' }
+  | { name: 'userList'; kind: 'following' | 'followers' | 'friends' | 'visitors'; userId?: string }
   | { name: 'systemChat'; kind: 'system' | 'team' }
   | { name: 'directChat'; threadId: string };
 
@@ -73,6 +74,9 @@ export interface UserProfile {
   birthDate: string;
   bio: string;
   avatar: string;
+  previousStaticAvatar?: string;
+  animatedAvatarExpiresAt?: number;
+  animatedAvatarIsGif?: boolean;
   cover: string;
   charmLevel: number;
   charmNeededXp: number;
@@ -90,6 +94,16 @@ export interface UserProfile {
   album: AlbumPhoto[];
   agencyName: string;
   agencyId: string;
+  frameUrl?: string;
+  frameKind?: 'svga' | 'video' | 'image';
+  waveUrl?: string;
+  waveKind?: 'svga' | 'video' | 'image';
+  bubbleUrl?: string;
+  bubbleKind?: 'svga' | 'video' | 'image';
+  bannerUrl?: string;
+  bannerKind?: 'svga' | 'video' | 'image';
+  ownedFramesCount?: number;
+  ownedVehiclesCount?: number;
 }
 
 export interface InvoiceRecord {
@@ -123,13 +137,25 @@ export interface SocialUser {
   charmLevel: number;
   wealthLevel: number;
   visitedAt?: string;
+  visitedAtMs?: number;
   isFollowing?: boolean;
   initials: string;
   hue: string;
   avatarSrc?: string;
   coverSrc?: string;
+  frameUrl?: string;
+  frameKind?: 'svga' | 'video' | 'image';
+  frameName?: string;
+  frameExpiresAt?: number;
+  waveUrl?: string;
+  waveKind?: 'svga' | 'video' | 'image';
+  entryUrl?: string;
+  entryKind?: 'svga' | 'video' | 'image';
+  ownedFramesCount?: number;
+  ownedVehiclesCount?: number;
   currentRoomId?: string;
   ownedRoomId?: string;
+  ownedRoomNumber?: string;
   roomLocked?: boolean;
   roomPin?: string;
   lastActiveDaysAgo?: number;
@@ -147,6 +173,8 @@ export interface SocialUser {
 
 export interface RoomSummary {
   id: string;
+  roomNumber?: string;
+  hostId?: string;
   title: string;
   hostName: string;
   country: CountryCode;
@@ -161,6 +189,9 @@ export interface RoomSummary {
 
 export interface ChatThread {
   id: string;
+  peerUid?: string;
+  peerFrameUrl?: string;
+  peerFrameKind?: 'svga' | 'video' | 'image';
   name: string;
   time: string;
   preview: string;
@@ -169,7 +200,16 @@ export interface ChatThread {
   initials: string;
   hue: string;
   avatarSrc?: string;
-  messages: { id: string; fromMe: boolean; text: string; time: string }[];
+  messages: {
+    id: string;
+    fromMe: boolean;
+    text: string;
+    time: string;
+    type?: 'text' | 'image' | 'voice';
+    imageUrl?: string;
+    audioUrl?: string;
+    audioDurationSec?: number;
+  }[];
 }
 
 export interface RoomLogEntry {
@@ -183,7 +223,11 @@ export interface RoomLogEntry {
 export interface RoomChatMessage {
   id: string;
   sender: string;
+  senderUid?: string;
   senderAvatar?: string;
+  senderFrameUrl?: string;
+  senderFrameKind?: 'svga' | 'video' | 'image';
+  bubbleUrl?: string;
   kind: 'chat' | 'system' | 'gift' | 'join';
   text: string;
   vipTier?: number;
@@ -193,7 +237,15 @@ export interface RoomChatMessage {
 
 export interface RoomSettingsState {
   roomName: string;
+  /** آي دي الغرفة الرقمي الفريد الخاص بهذه الغرفة فقط */
+  roomNumber?: string;
+  hostId?: string;
+  /** صورة الغرفة — تظهر على بطاقة الاكتشاف وفي أعلى الغرفة فقط */
   roomCover?: string;
+  roomCoverExpiresAt?: number;
+  /** خلفية الغرفة — تظهر كخلفية كاملة تحت المايكات داخل الغرفة فقط */
+  roomBackground?: string;
+  roomBackgroundExpiresAt?: number;
   roomTopic: string;
   roomTopicDesc: string;
   roomTag: 'Party' | 'Chat';
@@ -206,7 +258,21 @@ export interface RoomSettingsState {
   giftSounds: boolean;
   textChatEnabled: boolean;
   pkMode: PkMode | null;
-  seatOccupants: Record<number, { uid?: string; accountId?: string; name: string; avatar: string; muted: boolean; reaction?: string }>;
+  seatOccupants: Record<
+    number,
+    {
+      uid?: string;
+      accountId?: string;
+      name: string;
+      avatar: string;
+      muted: boolean;
+      reaction?: string;
+      frameUrl?: string;
+      frameKind?: 'svga' | 'video' | 'image';
+      waveUrl?: string;
+      waveKind?: 'svga' | 'video' | 'image';
+    }
+  >;
   lockedSeats: number[];
   admins: { id: string; name: string; role: string; hue: string; initials: string }[];
   bannedUsers: { id: string; name: string; hue: string; initials: string }[];

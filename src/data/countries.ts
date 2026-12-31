@@ -47,3 +47,10 @@ export function formatE164Phone(dialCode: string, rawInput: string): string {
   }
   return `${cleanDial}${digits}`;
 }
+
+export function getCountryNameAr(code?: string): string {
+  if (!code) return 'الجزائر';
+  const found = ARAB_AND_TURKEY_COUNTRIES.find((c) => c.code === code);
+  return found ? found.nameAr : 'الجزائر';
+}
+

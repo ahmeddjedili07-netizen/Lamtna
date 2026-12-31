@@ -31,6 +31,9 @@ export interface FirestoreUserWallet {
   role?: UserRole;
   banned?: boolean;
   country?: string;
+  gender?: 'male' | 'female';
+  age?: number;
+  onboardingCompleted?: boolean;
   bio?: string;
   coins: number;
   diamonds: number;
@@ -210,7 +213,7 @@ export async function ensureUserWalletDoc(
         ? (userSnap.data() as Partial<FirestoreUserWallet>)
         : null;
       const existingPub = pubSnap.exists()
-        ? (pubSnap.data() as { accountId?: string })
+        ? (pubSnap.data() as { accountId?: string; displayName?: string; vipTier?: number })
         : null;
 
       let chosenAccountId = '';
@@ -263,6 +266,7 @@ export async function ensureUserWalletDoc(
           role: isOwner ? 'owner' : 'user',
           banned: false,
           country: safeCountry,
+          onboardingCompleted: false,
           bio: '',
           coins: 0,
           diamonds: 0,
@@ -280,9 +284,14 @@ export async function ensureUserWalletDoc(
           lastActiveAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
+        if (!existingUser.displayName) patch.displayName = safeName;
         if (!existingUser.authProvider) patch.authProvider = provider;
         if (typeof existingUser.banned !== 'boolean') patch.banned = false;
         if (!existingUser.country) patch.country = safeCountry;
+        if (typeof existingUser.coins !== 'number') patch.coins = 0;
+        if (typeof existingUser.diamonds !== 'number') patch.diamonds = 0;
+        if (typeof existingUser.vipPoints !== 'number') patch.vipPoints = 0;
+        if (typeof existingUser.vipTier !== 'number') patch.vipTier = 0;
         if (isOwner && existingUser.role !== 'owner') patch.role = 'owner';
         else if (!existingUser.role) patch.role = 'user';
         if (existingUser.accountId !== chosenAccountId) {
@@ -331,8 +340,17 @@ export async function ensureUserWalletDoc(
         if (existingPub.accountId !== chosenAccountId) {
           pubPatch.accountId = chosenAccountId;
         }
-        if (options?.displayName) pubPatch.displayName = safeName;
+        if (options?.displayName) {
+          pubPatch.displayName = safeName;
+        } else if (existingUser?.displayName && existingPub.displayName !== existingUser.displayName) {
+          pubPatch.displayName = existingUser.displayName;
+        }
         if (options?.country) pubPatch.country = safeCountry;
+        const authoritativeVipTier =
+          typeof existingUser?.vipTier === 'number' ? existingUser.vipTier : 0;
+        if (existingPub.vipTier !== authoritativeVipTier) {
+          pubPatch.vipTier = authoritativeVipTier;
+        }
         tx.update(publicRef, pubPatch);
       }
 
@@ -560,17 +578,80 @@ export function resolveVipTierFromPoints(points: number): number {
   return 0;
 }
 
-/** Admin-only atomic approval: increments coins & exact VIP points on user wallet, updates order & invoice. */
-export async function approveRechargeOrder(order: FirestoreRechargeOrder): Promise<void> {
+/** Admin-only atomic approval: increments coins (+ active 4-day month-end coin bonus %) & VIP points (+ active 3-day month-end VIP bonus %, default 100%) on user wallet, updates order & invoices. */
+export async function approveRechargeOrder(order: FirestoreRechargeOrder): Promise<{
+  bonusCoins: number;
+  bonusPercent: number;
+  bonusVipPoints: number;
+  bonusVipPercent: number;
+}> {
   const path = `rechargeOrders/${order.id}`;
   try {
     const walletRef = doc(db, 'users', order.userId);
-    const walletSnap = await getDoc(walletRef);
+    const bonusRef = doc(db, 'appConfig', 'monthEndBonus');
+    const vipBonusRef = doc(db, 'appConfig', 'vipMonthEndBonus');
+    const [walletSnap, bonusSnap, vipBonusSnap] = await Promise.all([
+      getDoc(walletRef),
+      getDoc(bonusRef),
+      getDoc(vipBonusRef),
+    ]);
     if (!walletSnap.exists()) {
       throw new Error('محفظة المستخدم غير موجودة في قاعدة البيانات.');
     }
+
+    const now = new Date();
+    const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+
+    // 1. Coin bonus (default: last 4 days of month = 20%)
+    let bonusPercent = 0;
+    let bonusCoins = 0;
+    if (bonusSnap.exists()) {
+      const b = bonusSnap.data() as {
+        enabled?: boolean;
+        bonusPercent?: number;
+        durationDays?: number;
+        overrideActive?: boolean;
+      };
+      const enabled = b.enabled !== false;
+      const pct = Math.max(0, Math.min(60, Math.round(Number(b.bonusPercent ?? 20))));
+      const dur = Math.max(1, Math.min(15, Math.round(Number(b.durationDays ?? 4))));
+      const inWindow = now.getDate() >= daysInMonth - dur + 1;
+      if (enabled && (b.overrideActive === true || inWindow) && pct > 0) {
+        bonusPercent = pct;
+        bonusCoins = Math.floor(order.coins * (pct / 100));
+      }
+    } else if (now.getDate() >= daysInMonth - 4 + 1) {
+      bonusPercent = 20;
+      bonusCoins = Math.floor(order.coins * 0.2);
+    }
+
+    // 2. VIP points bonus (separate system, default: last 3 days of month = 100%)
+    let bonusVipPercent = 0;
+    let bonusVipPoints = 0;
+    if (vipBonusSnap.exists()) {
+      const vb = vipBonusSnap.data() as {
+        enabled?: boolean;
+        bonusPercent?: number;
+        durationDays?: number;
+        overrideActive?: boolean;
+      };
+      const enabled = vb.enabled !== false;
+      const pct = Math.max(0, Math.min(200, Math.round(Number(vb.bonusPercent ?? 100))));
+      const dur = Math.max(1, Math.min(15, Math.round(Number(vb.durationDays ?? 3))));
+      const inWindow = now.getDate() >= daysInMonth - dur + 1;
+      if (enabled && (vb.overrideActive === true || inWindow) && pct > 0) {
+        bonusVipPercent = pct;
+        bonusVipPoints = Math.floor(order.vipPoints * (pct / 100));
+      }
+    } else if (now.getDate() >= daysInMonth - 3 + 1) {
+      bonusVipPercent = 100;
+      bonusVipPoints = Math.floor(order.vipPoints * 1.0);
+    }
+
+    const totalCoinsAdded = order.coins + bonusCoins;
+    const totalVipPointsAdded = order.vipPoints + bonusVipPoints;
     const currentVip = Number(walletSnap.data()?.vipPoints ?? 0);
-    const nextVip = currentVip + order.vipPoints;
+    const nextVip = currentVip + totalVipPointsAdded;
     const nextTier = resolveVipTierFromPoints(nextVip);
 
     const batch = writeBatch(db);
@@ -580,15 +661,43 @@ export async function approveRechargeOrder(order: FirestoreRechargeOrder): Promi
     batch.update(doc(db, 'users', order.userId, 'invoices', order.id), {
       status: 'completed',
     });
+    if (bonusCoins > 0) {
+      batch.set(doc(db, 'users', order.userId, 'invoices', `${order.id}_bonus`), {
+        userId: order.userId,
+        type: 'recharge',
+        title: `مكافأة عرض نهاية الشهر (${bonusPercent}%)`,
+        amountLabel: `+${bonusCoins.toLocaleString('en-US')}`,
+        deltaCoins: bonusCoins,
+        status: 'completed',
+        createdAt: serverTimestamp(),
+      });
+    }
+    if (bonusVipPoints > 0) {
+      batch.set(doc(db, 'users', order.userId, 'invoices', `${order.id}_vip_bonus`), {
+        userId: order.userId,
+        type: 'vip',
+        title: `مكافأة نقاط VIP نهاية الشهر (${bonusVipPercent}%)`,
+        amountLabel: `+${bonusVipPoints.toLocaleString('en-US')} VIP`,
+        deltaVipPoints: bonusVipPoints,
+        status: 'completed',
+        createdAt: serverTimestamp(),
+      });
+    }
     batch.update(walletRef, {
-      coins: increment(order.coins),
-      vipPoints: increment(order.vipPoints),
+      coins: increment(totalCoinsAdded),
+      vipPoints: increment(totalVipPointsAdded),
+      vipTier: nextTier,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'publicProfiles', order.userId), {
       vipTier: nextTier,
       updatedAt: serverTimestamp(),
     });
     await batch.commit();
+    return { bonusCoins, bonusPercent, bonusVipPoints, bonusVipPercent };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+    return { bonusCoins: 0, bonusPercent: 0, bonusVipPoints: 0, bonusVipPercent: 0 };
   }
 }
 
@@ -687,6 +796,11 @@ export interface FirestoreGiftDiamondCredit {
  * Atomically deducts coins from /users/{uid}.coins in Firestore, records an immutable
  * gift invoice, AND credits every real recipient 1:1 in diamonds (1 coin = 1 diamond).
  */
+export function formatCoinDisplay(coins: number, isInfinite?: boolean): string {
+  if (isInfinite) return '∞';
+  return Math.max(0, Math.floor(Number(coins) || 0)).toLocaleString('en-US');
+}
+
 export async function spendCoinsForGiftInFirestore(params: {
   uid: string;
   senderName?: string;
@@ -698,6 +812,7 @@ export async function spendCoinsForGiftInFirestore(params: {
   totalCoins: number;
   categoryLabel?: string;
   recipients?: { uid: string; name: string }[];
+  isOwnerInfinite?: boolean;
 }): Promise<SpendGiftResult> {
   const safeTotal = Math.max(0, Math.floor(params.totalCoins));
   const safeQty = Math.max(1, Math.min(99, Math.floor(params.quantity)));
@@ -707,6 +822,7 @@ export async function spendCoinsForGiftInFirestore(params: {
 
   const invoiceId = `gft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const walletRef = doc(db, 'users', params.uid);
+  const agencyRef = doc(db, 'rechargeAgencies', params.uid);
   const invoiceRef = doc(db, 'users', params.uid, 'invoices', invoiceId);
   const titleBase = params.categoryLabel
     ? `إرسال هدية ${params.giftName} (${params.categoryLabel}) ×${safeQty}`
@@ -729,7 +845,10 @@ export async function spendCoinsForGiftInFirestore(params: {
 
   try {
     const newBalance = await runTransaction(db, async (tx) => {
-      const senderSnap = await tx.get(walletRef);
+      const [senderSnap, agencySnap] = await Promise.all([
+        tx.get(walletRef),
+        tx.get(agencyRef),
+      ]);
       if (!senderSnap.exists()) {
         throw new Error('WALLET_NOT_FOUND');
       }
@@ -742,14 +861,47 @@ export async function spendCoinsForGiftInFirestore(params: {
       );
 
       const senderData = senderSnap.data() ?? {};
-      const currentCoins = Number(senderData.coins ?? 0);
-      if (!Number.isFinite(currentCoins) || currentCoins < safeTotal) {
-        const err = new Error('INSUFFICIENT_COINS') as Error & { balance?: number };
-        err.balance = Math.max(0, Math.floor(currentCoins));
-        throw err;
+      const currentCoins = Math.max(0, Math.floor(Number(senderData.coins ?? 0)));
+      const hasActiveAgency =
+        agencySnap.exists() && agencySnap.data()?.status === 'active';
+      const agencyCoins = hasActiveAgency
+        ? Math.max(0, Math.floor(Number(agencySnap.data()?.coinBalance ?? 0)))
+        : 0;
+
+      const isInfiniteOwner = Boolean(
+        params.isOwnerInfinite || senderData.role === 'owner',
+      );
+
+      let nextCoins = currentCoins;
+
+      if (isInfiniteOwner) {
+        // Owners have infinite coins — never reject and never deplete below standing balance
+        nextCoins = currentCoins;
+      } else if (hasActiveAgency) {
+        // Unified active Recharge Agency balance == Wallet / Gift Box balance
+        const unifiedBalance = Math.max(currentCoins, agencyCoins);
+        if (!Number.isFinite(unifiedBalance) || unifiedBalance < safeTotal) {
+          const err = new Error('INSUFFICIENT_COINS') as Error & { balance?: number };
+          err.balance = Math.max(0, unifiedBalance);
+          throw err;
+        }
+        nextCoins = Math.max(0, Math.floor(unifiedBalance - safeTotal));
+        // Keep /rechargeAgencies/{uid}.coinBalance strictly synchronized with /users/{uid}.coins
+        if (agencyCoins !== nextCoins) {
+          tx.update(agencyRef, {
+            coinBalance: nextCoins,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        if (!Number.isFinite(currentCoins) || currentCoins < safeTotal) {
+          const err = new Error('INSUFFICIENT_COINS') as Error & { balance?: number };
+          err.balance = Math.max(0, currentCoins);
+          throw err;
+        }
+        nextCoins = Math.floor(currentCoins - safeTotal);
       }
 
-      const nextCoins = Math.floor(currentCoins - safeTotal);
       const senderIncludesSelf =
         perRecipientDiamonds > 0 && uniqueRecipientUids.includes(params.uid);
 
@@ -786,8 +938,8 @@ export async function spendCoinsForGiftInFirestore(params: {
         userId: params.uid,
         type: 'gift',
         title: safeTitle,
-        amountLabel: `-${safeTotal.toLocaleString('en-US')}`,
-        deltaCoins: -safeTotal,
+        amountLabel: isInfiniteOwner ? '∞' : `-${safeTotal.toLocaleString('en-US')}`,
+        deltaCoins: isInfiniteOwner ? 0 : -safeTotal,
         status: 'completed',
         createdAt: serverTimestamp(),
       });

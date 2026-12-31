@@ -31,9 +31,11 @@ import { auth, FIREBASE_PROJECT_ID, googleProvider } from '../lib/firebase';
 import { ensureUserWalletDoc } from '../lib/walletFirestore';
 import { CountryFlag } from '../components/LuxuryAssets';
 import { RoyalImage } from '../components/AvatarWithFrame';
+import { PWAInstallButton } from '../components/PWAInstallButton';
 
 interface AuthScreenProps {
   onAuthenticated: (user: User) => void;
+  onOpenWebsite?: () => void;
 }
 
 type ModalMode = null | 'phone' | 'email' | 'terms';
@@ -126,7 +128,7 @@ function mapFirebaseAuthError(err: unknown): { message: string; code: string } {
   }
 }
 
-export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
+export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, onOpenWebsite }) => {
   const [modal, setModal] = useState<ModalMode>(null);
   const [emailMode, setEmailMode] = useState<EmailMode>('login');
 
@@ -517,8 +519,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
             </span>
           </button>
 
+          {/* Direct Android App Install & Official Website Link */}
+          <div className="pt-2 space-y-2">
+            <PWAInstallButton variant="compact" />
+            {onOpenWebsite && (
+              <button
+                type="button"
+                onClick={onOpenWebsite}
+                className="w-full h-10 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white/90 transition-colors cursor-pointer"
+              >
+                الموقع الرسمي ورابط التحميل المباشر للأندرويد
+              </button>
+            )}
+          </div>
+
           {/* Footer Privacy & Terms */}
-          <div className="pt-4 text-center text-xs sm:text-sm font-medium text-white/90 leading-relaxed">
+          <div className="pt-3 text-center text-xs sm:text-sm font-medium text-white/90 leading-relaxed">
             <p>نوافق على</p>
             <button
               type="button"

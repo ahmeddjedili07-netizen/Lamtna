@@ -5,10 +5,18 @@ import { ARAB_AND_TURKEY_COUNTRIES } from '../data/countries';
 import type { CountryCode, RoomSummary, ScreenRoute } from '../types/app';
 import { RoyalImage } from '../components/AvatarWithFrame';
 import { CountryFlag, VipCrystalCrest } from '../components/LuxuryAssets';
+import { MonthEndRechargePromoCard } from '../components/MonthEndRechargePromoCard';
+import { VipMonthEndPromoCard } from '../components/VipMonthEndPromoCard';
+import { computeMonthEndBonusWindow, type MonthEndBonusConfig, type VipMonthEndBonusConfig } from '../lib/pricingConfig';
 
 interface DiscoveryScreenProps {
   rooms: RoomSummary[];
   customRoomCovers: Record<string, string>;
+  userCountry?: CountryCode;
+  monthEndBonusConfig?: MonthEndBonusConfig | null;
+  earnedMonthlyBonusCoins?: number;
+  vipMonthEndBonusConfig?: VipMonthEndBonusConfig | null;
+  earnedMonthlyBonusVipPoints?: number;
   onCreateRoom: (payload: {
     title: string;
     country: CountryCode;
@@ -23,15 +31,7 @@ interface DiscoveryScreenProps {
 
 const FILTER_COUNTRIES: { code: CountryCode | 'ALL'; label: string }[] = [
   { code: 'ALL', label: 'الكل' },
-  { code: 'DZ', label: 'الجزائر' },
-  { code: 'SA', label: 'السعودية' },
-  { code: 'EG', label: 'مصر' },
-  { code: 'MA', label: 'المغرب' },
-  { code: 'TN', label: 'تونس' },
-  { code: 'AE', label: 'الإمارات' },
-  { code: 'KW', label: 'الكويت' },
-  { code: 'QA', label: 'قطر' },
-  { code: 'TR', label: 'تركيا' },
+  ...ARAB_AND_TURKEY_COUNTRIES.map((c) => ({ code: c.code, label: c.nameAr })),
 ];
 
 const PROMO_BANNERS = [
@@ -61,6 +61,11 @@ const ROOM_THEME_MAP: Record<RoomSummary['theme'], string> = {
 export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
   rooms,
   customRoomCovers,
+  userCountry = 'DZ',
+  monthEndBonusConfig = null,
+  earnedMonthlyBonusCoins = 0,
+  vipMonthEndBonusConfig = null,
+  earnedMonthlyBonusVipPoints = 0,
   onCreateRoom,
   onNavigate,
   onEnterRoom,
@@ -71,12 +76,16 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
   const [showCreateModal, setShowCreateModal] = useState(false);
 
   const [newTitle, setNewTitle] = useState('');
-  const [newCountry, setNewCountry] = useState<CountryCode>('DZ');
+  const [newCountry, setNewCountry] = useState<CountryCode>(userCountry);
   const [newCategory, setNewCategory] = useState<'Party' | 'Chat'>('Party');
   const [newTag, setNewTag] = useState('سهرة ملكية');
   const [newTheme, setNewTheme] = useState<RoomSummary['theme']>('gold');
   const [newLocked, setNewLocked] = useState(false);
   const [creating, setCreating] = useState(false);
+
+  useEffect(() => {
+    setNewCountry(userCountry);
+  }, [userCountry]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -117,9 +126,9 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
   };
 
   return (
-    <div className="relative min-h-screen w-full pb-28 lg:pb-12 overflow-x-hidden">
+    <div className="relative min-h-[100dvh] w-full pb-28 overflow-x-hidden">
       {/* Luxury Royal Velvet Stage Backdrop */}
-      <div className="fixed inset-0 lg:right-64 -z-10 pointer-events-none">
+      <div className="fixed inset-0 -z-10 pointer-events-none">
         <RoyalImage
           src={APP_IMAGES.royalStage}
           alt="خلفية اكتشاف الغرف"
@@ -129,7 +138,7 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
         <div className="absolute top-0 inset-x-0 h-56 bg-[radial-gradient(ellipse_at_top,rgba(255,215,0,0.16),transparent_68%)]" />
       </div>
 
-      <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pt-5">
+      <div className="w-full px-4 pt-5">
         {/* Top Bar */}
         <div className="flex items-center justify-between gap-3 mb-5">
           <div className="flex items-center gap-5 sm:gap-6">
@@ -238,34 +247,64 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
           </div>
         </div>
 
-        {/* Country Flag Filter Strip */}
-        <div className="flex items-center gap-2.5 overflow-x-auto hide-scrollbar pb-2 mb-5">
+        {/* Month-End 4-Day 20% Recharge Cashback Card (Visible strictly when active) */}
+        {monthEndBonusConfig && computeMonthEndBonusWindow(monthEndBonusConfig).isActiveNow && (
+          <div className="mb-5">
+            <MonthEndRechargePromoCard
+              config={monthEndBonusConfig}
+              earnedBonusCoins={earnedMonthlyBonusCoins}
+              variant="dark"
+              actionLabel="شحن الآن"
+              onAction={() => onNavigate({ name: 'wallet', initialTab: 'recharge' })}
+            />
+          </div>
+        )}
+
+        {/* Month-End 3-Day 100% VIP Points Bonus Card (Visible strictly when active) */}
+        {vipMonthEndBonusConfig && computeMonthEndBonusWindow(vipMonthEndBonusConfig).isActiveNow && (
+          <div className="mb-5">
+            <VipMonthEndPromoCard
+              config={vipMonthEndBonusConfig}
+              earnedBonusVipPoints={earnedMonthlyBonusVipPoints}
+              variant="dark"
+              actionLabel="شحن وترقية VIP"
+              onAction={() => onNavigate({ name: 'wallet', initialTab: 'recharge' })}
+            />
+          </div>
+        )}
+
+        {/* Country Flag Filter Strip (All 23 Arab Countries + Turkey) */}
+        <div className="flex items-center gap-2 overflow-x-auto hide-scrollbar pb-2 mb-4">
           {FILTER_COUNTRIES.map((item) => {
             const active = countryFilter === item.code;
             return (
               <button
                 key={item.code}
                 type="button"
+                title={item.label}
                 onClick={() => setCountryFilter(item.code)}
-                className={`h-10 px-4 rounded-full flex items-center justify-center gap-2 shrink-0 border transition-all cursor-pointer whitespace-nowrap ${
+                className={`h-9 px-3 rounded-full flex items-center justify-center gap-1.5 shrink-0 border transition-all cursor-pointer whitespace-nowrap ${
                   active
-                    ? 'bg-gradient-to-l from-[#7E22CE]/60 to-[#4C1D95]/70 border-[#E9D5FF]/70 text-white font-bold shadow-[0_0_14px_rgba(168,85,247,0.4)]'
+                    ? 'bg-gradient-to-l from-[#7E22CE]/70 to-[#4C1D95]/80 border-[#FFD700]/75 text-white font-bold shadow-[0_0_14px_rgba(168,85,247,0.4)]'
                     : 'bg-black/40 border-white/15 text-white/75 hover:bg-white/10'
                 }`}
               >
                 {item.code === 'ALL' ? (
-                  <span className="text-xs sm:text-sm font-bold">{item.label}</span>
+                  <span className="text-xs font-bold">{item.label}</span>
                 ) : (
-                  <CountryFlag code={item.code} className="w-6 h-4" />
+                  <>
+                    <CountryFlag code={item.code} className="w-5 h-3.5 shrink-0" />
+                    {active && <span className="text-[11px] font-bold text-[#FFE066]">{item.label}</span>}
+                  </>
                 )}
               </button>
             );
           })}
         </div>
 
-        {/* Live Firestore Rooms Grid */}
+        {/* Live Firestore Rooms Grid (Strictly Mobile 2-Column) */}
         {displayRooms.length > 0 ? (
-          <div className="grid grid-cols-2 md:grid-cols-3 gap-3.5 sm:gap-5">
+          <div className="grid grid-cols-2 gap-3.5">
             {displayRooms.map((room) => {
               const displayCover = customRoomCovers[room.id] || room.coverSrc;
               return (
@@ -341,22 +380,37 @@ export const DiscoveryScreen: React.FC<DiscoveryScreenProps> = ({
             })}
           </div>
         ) : (
-          <div className="rounded-3xl bg-[#160722]/75 border border-[#FFD700]/20 py-16 px-6 text-center">
+          <div className="rounded-3xl bg-[#160722]/75 border border-[#FFD700]/20 py-14 px-5 text-center">
             <Radio className="w-10 h-10 text-[#FFD700]/75 mx-auto mb-3" />
             <p className="text-base font-extrabold text-white mb-1">
-              لا توجد غرف صوتية حقيقية حاليًا
+              {countryFilter === 'ALL'
+                ? 'لا توجد غرف صوتية نشطة حاليًا'
+                : `لا توجد غرف نشطة من ${FILTER_COUNTRIES.find((c) => c.code === countryFilter)?.label ?? ''} حاليًا`}
             </p>
-            <p className="text-xs sm:text-sm text-white/60 mb-5">
-              تم إزالة جميع الغرف الوهمية. أنشئ أول غرفة حقيقية ليتم حفظها في Firebase.
+            <p className="text-xs text-white/60 mb-5">
+              {countryFilter === 'ALL'
+                ? 'أنشئ أول غرفة صوتية حقيقية وادعُ أصدقاءك للانضمام.'
+                : 'تظهر هنا تلقائياً جميع غرف المستخدمين المسجلين بهذه الدولة.'}
             </p>
-            <button
-              type="button"
-              onClick={() => setShowCreateModal(true)}
-              className="px-6 h-11 rounded-full bg-gradient-to-l from-[#FFD700] to-[#D97706] text-[#1A0826] text-xs font-extrabold cursor-pointer inline-flex items-center gap-2"
-            >
-              <Plus className="w-4 h-4" />
-              <span>إنشاء غرفة جديدة</span>
-            </button>
+            <div className="flex items-center justify-center gap-2.5 flex-wrap">
+              {countryFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => setCountryFilter('ALL')}
+                  className="px-5 h-10 rounded-full bg-white/10 hover:bg-white/15 border border-white/20 text-white text-xs font-bold cursor-pointer"
+                >
+                  عرض جميع الدول
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(true)}
+                className="px-5 h-10 rounded-full bg-gradient-to-l from-[#FFD700] to-[#D97706] text-[#1A0826] text-xs font-extrabold cursor-pointer inline-flex items-center gap-2"
+              >
+                <Plus className="w-4 h-4" />
+                <span>إنشاء غرفة</span>
+              </button>
+            </div>
           </div>
         )}
       </div>
